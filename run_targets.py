@@ -20,6 +20,25 @@ started. Then for each target, in turn:
    calibrated data imaged again, cleaned as deeply and corrected for the
    primary beam, beside the robust-0 image, never instead of it.
 
+Where the data hold the cross hands (RL and LR, or XY and YX; see
+``import_calibrated.py --correlations all``), every solve gives both hands
+of an antenna one phase and one delay, which keeps the phase between the
+hands that the calibration stage's polarisation calibration (``polcal.py``)
+set, and a last stage, ``polarisation_image.py``, images Stokes Q and U in
+sub-bands and gives each source of the PyBDSF catalogue its Faraday depth,
+polarised flux, fraction and angle. ``--no-polarisation`` leaves both out.
+Where the products hold ``calibration/ionosphere_report.json`` (the
+calibration stage's, from GNSS TEC maps; or ``ionosphere.py report`` for
+data calibrated elsewhere), that stage also takes the ionosphere's Faraday
+rotation out of the target's kept scans (``--ionosphere-correction``).
+
+After the per-target products are ready, ``mosaic_pointings.py`` combines
+overlapping pointings in the workdir, separately for each image weighting.
+
+``--no-apply-selfcal`` saves the field and target self-calibration tables
+as diagnostics. Peeling starts from the calibrated target scans. Each
+isolated source still gets the directional gains needed for its subtraction.
+
 This is the sequence worked out on G0212-0335 (findings 118 to 128). What
 was done there by hand and is decided here by rule: the cores-only models
 go down to a fraction of each field's own brightest pixel, not to a number
@@ -85,6 +104,8 @@ STAGES = ("scans", "field", "peel", "target", "primary_beam")
 # left by an earlier run, whose first rounds were against cores-only
 # models, is neither used nor removed, and the stage is done again here.
 TARGET_FOLDER = "target_whole_field"
+POLARISATION_FOLDER = "polarisation"
+CROSS_HANDS = {"RL", "LR", "XY", "YX"}
 
 
 def load_imager():
@@ -97,6 +118,24 @@ def load_imager():
 
 
 IMAGER = load_imager()
+
+
+def load_finder():
+    spec = importlib.util.spec_from_file_location(
+        "run_targets_finder", Path(SCRIPT_DIR) / "find_sources.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_restorer():
+    spec = importlib.util.spec_from_file_location(
+        "run_targets_restorer", Path(SCRIPT_DIR) / "restore_peeled.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def load_recipe():
@@ -146,6 +185,92 @@ def write_json(path, data):
     with open(scratch, "w") as handle:
         json.dump(data, handle, indent=2)
     scratch.replace(path)
+
+
+# What --redo makes again of a target this run takes: its final images
+# (every weighting), the whole recipe on what is left after peeling, the
+# peeling and that recipe, or everything after the choice of scans (field,
+# peeling and target).
+REDO_CHOICES = ("images", "target", "peel", "field")
+
+
+def set_aside(path):
+    """Rename ``path`` to the first free ``<name>.superseded.<n>``."""
+
+    path = Path(path)
+    index = 1
+    while True:
+        moved = path.with_name(f"{path.name}.superseded.{index}")
+        if not moved.exists():
+            break
+        index += 1
+    path.rename(moved)
+    return moved
+
+
+def redo(folder, target, what):
+    """Set a target's products aside so that this run makes them again.
+
+    The COSMOS-200hr images of November 2026 are the case: 16 cleans ran
+    away in one sub-image, in the final images of six nights and in the
+    self-calibration models of some. ``images`` sets aside the final images
+    (and with them their beam corrections, restored copies and source
+    lists) and has the recipe make its final image again from the
+    calibrated data it kept; ``target`` sets aside the whole recipe on the
+    peeled data, models and solutions too; ``peel`` sets aside the peeling
+    and the target's recipe, and keeps the field's (39_077_26JAN21, whose
+    first source was peeled on models 43 to 75 times the noise of its data,
+    and whose final images came out worse than the field's before
+    peeling); ``field`` sets aside the field's recipe, the peeling and the
+    target's recipe (39_077_27JAN21, whose field's last model ran away as
+    well). Nothing is deleted: each folder is renamed
+    ``<name>.superseded.<n>`` beside where it was. Returns the folders set
+    aside.
+    """
+
+    if what not in REDO_CHOICES:
+        raise ValueError(f"--redo takes {', '.join(REDO_CHOICES)}")
+    folder = Path(folder)
+    recipe = folder / TARGET_FOLDER
+    if not (recipe / target / "recipe_report.json").is_file():
+        # Nothing was peeled: the field's own recipe made the final image.
+        recipe = folder / "field"
+    moved = []
+    if what in ("field", "peel"):
+        names = ("peel", TARGET_FOLDER)
+        if what == "field":
+            names = ("field",) + names
+        for name in names:
+            if (folder / name).exists():
+                moved.append(set_aside(folder / name))
+    elif what == "target":
+        if recipe.name != TARGET_FOLDER:
+            print(
+                f"{target}: nothing was peeled, so there is no recipe on "
+                "peeled data to make again; --redo images remakes the "
+                "final images.",
+                flush=True,
+            )
+            return moved
+        moved.append(set_aside(recipe))
+    else:
+        report_path = recipe / target / "recipe_report.json"
+        report = read_json(report_path)
+        if report is None:
+            return moved
+        images = recipe / target / "images"
+        for path in sorted(images.glob("final*")):
+            if path.is_dir() and ".superseded." not in path.name:
+                moved.append(set_aside(path))
+        done = report.get("done") or []
+        if "final:image" in done:
+            report["done"] = [key for key in done if key != "final:image"]
+            report.pop("final", None)
+            write_json(report_path, report)
+    sources = folder / "sources"
+    if sources.exists():
+        moved.append(set_aside(sources))
+    return moved
 
 
 def products_context(products):
@@ -295,6 +420,49 @@ def recorded_channel_range(products):
     return (first, end) if end > first else None
 
 
+def target_channel_order(products):
+    """How many channels a calibrated target holds, and whether they run down.
+
+    ``(count, descending)``. uGMRT's lower-sideband bands record their
+    channels from the top of the band down (Band 3: 514.95 to 315.05 MHz);
+    CASA counts channels in the order the data hold them, WSClean counts them
+    up in frequency. ``count`` is the inspection's channels divided by the
+    calibration stage's own averaging (``target_channel_average.json``), or
+    None where that is not a whole number or the products do not say;
+    ``descending`` is False where they do not say.
+    """
+
+    products = Path(products)
+    inspection = read_json(products / "inspection" / "inspection_report.json")
+    spws = inspection.get("spws") if isinstance(inspection, dict) else None
+    if not isinstance(spws, dict) or len(spws) != 1:
+        return None, False
+    record = next(iter(spws.values()))
+    if not isinstance(record, dict):
+        return None, False
+    frequencies = record.get("channel_frequencies_MHz")
+    try:
+        descending = (len(frequencies) > 1
+                      and float(frequencies[0]) > float(frequencies[-1]))
+    except (TypeError, ValueError):
+        descending = False
+    try:
+        total = int(record["nchan"])
+    except (KeyError, TypeError, ValueError):
+        total = len(frequencies) if isinstance(frequencies, list) else None
+    width = 1
+    average = read_json(
+        products / "calibration" / "target_channel_average.json")
+    if isinstance(average, dict):
+        try:
+            width = max(1, int(average.get("width", 1)))
+        except (TypeError, ValueError):
+            return None, descending
+    if not total or total % width:
+        return None, descending
+    return total // width, descending
+
+
 def has_primary_beam(telescope, profile):
     """Whether a band has a measured primary-beam model in the pipeline."""
 
@@ -351,7 +519,10 @@ def resolve_telescope(args, error):
               "--no-primary-beam to image it without the correction")
     if telescope == "ugmrt":
         # The recipe's own reference antennas are uGMRT's, as every uGMRT
-        # run of this chain has used them.
+        # run of this chain has used them, less any that calibration left
+        # out, the one it referred its solves to first.
+        if not args.refant:
+            args.refant = calibration_refants(args.products)
         return args
     if not args.refant:
         preferred = (
@@ -360,6 +531,43 @@ def resolve_telescope(args, error):
         order = [context["refant"]] + list(preferred)
         args.refant = ",".join(dict.fromkeys(name for name in order if name))
     return args
+
+
+# The reference antennas of the self-calibration recipe on uGMRT data
+# (selfcal_recipe.py's own --refant).
+UGMRT_REFANTS = ("C00", "W03", "E05", "E02", "E06")
+
+
+def calibration_refants(products):
+    """uGMRT's reference antennas, less those calibration left out.
+
+    Calibration excludes an antenna it cannot use, whose data are then
+    flagged; when that antenna is its reference, calibration refers the
+    run to another and records it beside its tables. Given an antenna
+    without data first, the recipe's gain solves solve nothing: on
+    39_077_24FEB21 (2026-11-30) C00 was out, every antenna's delay came back
+    flagged and the field stage stopped. The antenna calibration referred
+    to goes first. None when the recipe's own list stands.
+    """
+
+    calibration = Path(products) / "calibration"
+    record = read_json(calibration / "delay_quarantined_antennas.json")
+    excluded = {
+        str(item.get("name")).strip()
+        for item in ((record or {}).get("antennas") or [])
+        if isinstance(item, dict) and item.get("name")
+    } if isinstance(record, dict) else set()
+    switch = read_json(calibration / "reference_antenna_switch.json")
+    first = (switch or {}).get("reference_antenna") if isinstance(
+        switch, dict) else None
+    chosen = [
+        name for name in dict.fromkeys(
+            ([str(first).strip()] if first else []) + list(UGMRT_REFANTS))
+        if name and name not in excluded
+    ]
+    if not chosen or chosen == list(UGMRT_REFANTS):
+        return None
+    return ",".join(chosen)
 
 
 def targets_of(products):
@@ -380,24 +588,52 @@ def targets_of(products):
 # ---------------------------------------------------------------------------
 
 def averaged_channel_range(args):
-    """The channel range in the data the images are made from.
+    """The channel range in the data the images are made from, for WSClean.
 
-    ``--channel-range`` counts the calibrated data's channels. With
-    ``--average-channels N`` the images are made from a copy with every N
-    channels averaged; its range keeps only channels made wholly of data.
+    ``--channel-range`` counts the calibrated data's channels in the order
+    the data hold them, as CASA does (``select_scans.py`` is given it so).
+    With ``--average-channels N`` the images are made from a copy with every
+    N channels averaged; its range keeps only channels made wholly of data.
+    Every step given this range passes it to WSClean, which counts its
+    ``-channel-range`` up in frequency whatever the data's order: for
+    channels that run down (``target_channel_order``) it is turned round.
+    Given 77-973 of Band 3's 1024 averaged channels, which run from 500 down
+    to 325 MHz, WSClean imaged 330-505 MHz, the top 5 MHz of it flagged
+    (39_077, 2026-11-20).
     """
 
     first, end = (int(value) for value in args.channel_range)
     average = int(getattr(args, "average_channels", 1) or 1)
-    if average == 1:
+    if average > 1:
+        first, end = -(-first // average), end // average
+        if end <= first:
+            raise SystemExit(
+                f"--channel-range {args.channel_range[0]} "
+                f"{args.channel_range[1]} leaves no whole channel after "
+                f"averaging every {average}."
+            )
+    products = getattr(args, "products", None)
+    if products is None:
         return first, end
-    first, end = -(-first // average), end // average
-    if end <= first:
+    count, descending = target_channel_order(products)
+    if not descending:
+        return first, end
+    if count is None or count % average:
+        raise SystemExit(
+            "The calibrated targets' channels run down in frequency and "
+            "WSClean counts them up, so their range is turned round for it; "
+            + ("the products do not say how many channels the targets hold."
+               if count is None else
+               f"their {count} channels do not average by {average} into "
+               "whole ones: give an --average-channels that divides them.")
+        )
+    total = count // average
+    if not 0 <= first < end <= total:
         raise SystemExit(
             f"--channel-range {args.channel_range[0]} {args.channel_range[1]}"
-            f" leaves no whole channel after averaging every {average}."
+            f" does not fit the targets' {count} channels."
         )
-    return first, end
+    return total - end, total - first
 
 
 def shared(args):
@@ -500,8 +736,99 @@ def recipe_options(args):
         "--core-fraction", f"{float(args.core_fraction):g}",
         *refant_options(args),
         *resources(args),
+        *(["--keep-cross-hand-phase"]
+          if getattr(args, "keep_cross_hand_phase", False) else []),
+        *(["--solve-only"] if getattr(args, "no_apply_selfcal", False) else []),
         "--tidy",
     ]
+
+
+def polarisation_calibrated(products):
+    """Whether the cross hands were calibrated, and if not, why.
+
+    The pipeline's own products say so in the calibration stage's
+    polarisation record; without it (calibrated before that stage existed)
+    they were not. Data imported from elsewhere were calibrated there.
+    """
+
+    products = Path(products)
+    inspection = read_json(products / "inspection" / "inspection_report.json")
+    if (inspection or {}).get("made_by") == "import_calibrated.py":
+        return True, None
+    record = read_json(products / "calibration" / "polarisation_report.json")
+    if record is None:
+        return False, ("the calibration stage made no polarisation record: "
+                       "calibrate again to calibrate the cross hands")
+    if record.get("status") != "done":
+        return False, (f"the calibration stage's polarisation was "
+                       f"{record.get('status')}"
+                       + (f" ({record.get('reason') or record.get('error')})"
+                          if record.get("reason") or record.get("error")
+                          else ""))
+    return True, None
+
+
+def polarisation_wanted(args):
+    """Whether the targets' data hold calibrated cross hands, and
+    polarisation was not switched off (``--no-polarisation``)."""
+
+    if not getattr(args, "polarisation", True):
+        return False
+    found = IMAGER.correlations_of(args.products) or set()
+    if not found & CROSS_HANDS:
+        return False
+    calibrated, why = polarisation_calibrated(args.products)
+    if not calibrated:
+        print(f"The data hold cross hands, but no Q and U are made: {why}.",
+              flush=True)
+    return calibrated
+
+
+def source_list(folder):
+    """The PyBDSF source list (CSV) of the target's robust-0 image."""
+
+    found = read_json(Path(folder) / "sources" / "sources_report.json") or {}
+    image = (found.get("images") or {}).get("robust_0") or {}
+    path = image.get("catalogue_csv")
+    if image.get("status") != "success" or not path or not Path(path).is_file():
+        return None
+    return path
+
+
+def ionosphere_record(args):
+    """The products' record of the ionosphere's rotation, if they hold one."""
+
+    path = Path(args.products) / "calibration" / "ionosphere_report.json"
+    return path if path.is_file() else None
+
+
+def polarisation_command(args, target, ms, catalogue, folder, scans=None):
+    """Q and U of the target's final data, and its sources' Faraday depths."""
+
+    command = script("polarisation_image.py") + [
+        "--ms", str(ms), "--target", target,
+        "--workdir", str(Path(folder) / POLARISATION_FOLDER),
+        "--telescope", str(args.telescope), "--band", str(args.band),
+        "--cell", f"{float(args.cell):g}",
+        "--imsize", str(min(int(args.imsize),
+                            int(getattr(args, "polarisation_imsize", 3072)))),
+        "--channels-out",
+        str(int(getattr(args, "polarisation_channels", 24))),
+        "--pbmin", f"{float(args.pbmin):g}",
+        *resources(args), *shared(args),
+    ]
+    if catalogue:
+        command += ["--sources", str(catalogue)]
+    mode = getattr(args, "ionosphere_correction", "auto") or "auto"
+    record = ionosphere_record(args)
+    if record is not None and mode != "off":
+        command += ["--ionosphere", str(record), "--field", target,
+                    "--ionosphere-correction", mode]
+        if scans:
+            command += ["--scans", *[str(int(scan)) for scan in scans]]
+    if getattr(args, "keep_rotated", False):
+        command.append("--keep-rotated")
+    return command
 
 
 def time_phase_rounds(args):
@@ -729,12 +1056,17 @@ def recipe_input(folder, target):
         "input")
 
 
-def recipe_result(folder, target):
+def recipe_result(folder, target, solve_only=False):
     """Calibrated data, the name of the final image, and its numbers."""
 
     report = read_json(folder / target / "recipe_report.json") or {}
+    if report and report.get("solve_only", False) != solve_only:
+        raise RuntimeError(f"The gain application mode has changed in {folder}. "
+                           "Use a separate work folder.")
     if "final:image" not in report.get("done", []):
         return None
+    if solve_only and report.get("calibrated_measurement_set") != report.get("input"):
+        raise RuntimeError(f"The diagnostic recipe in {folder} did not return its input MS.")
     first = sorted(
         (folder / target / "images" / "final").glob("*/*_I-MFS-image.fits")
     )
@@ -809,6 +1141,94 @@ def extra_images(args):
     )
 
 
+def restore_command(args, target):
+    """The peeled sources put back into a target's final images."""
+
+    return script("restore_peeled.py") + [
+        "--workdir", str(args.workdir), "--target", target,
+    ]
+
+
+def sources_command(args, target, images):
+    """PyBDSF on a target's final images, to find and count its sources."""
+
+    command = script("find_sources.py") + [
+        "--workdir", str(args.workdir), "--target", target,
+        "--image", *[f"{item['label']}={item['image']}" for item in images],
+    ]
+    if getattr(args, "source_finder", None):
+        command += ["--source-finder", args.source_finder]
+    return command
+
+
+def mosaicking_enabled(args, targets):
+    return (len(targets) > 1 and not getattr(args, "no_mosaic", False)
+            and not getattr(args, "no_primary_beam", False))
+
+
+def mosaic_command(args, targets):
+    command = script("mosaic_pointings.py") + [
+        "--workdir", str(args.workdir), "--pbmin", str(args.pbmin),
+        "--targets", *targets,
+    ]
+    if not getattr(args, "restore_peeled", True):
+        command.append("--no-restore")
+    return command
+
+
+def finish_mosaics(args, workdir, targets):
+    if not mosaicking_enabled(args, targets):
+        return
+    spec = importlib.util.spec_from_file_location(
+        "run_targets_mosaicker", Path(SCRIPT_DIR) / "mosaic_pointings.py"
+    )
+    mosaicker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mosaicker)
+    inputs = mosaicker.pointing_inputs(
+        workdir, targets, getattr(args, "restore_peeled", True), args.pbmin)
+    if not mosaicker.variants(inputs):
+        return
+    folder = workdir / "mosaics"
+    folder.mkdir(exist_ok=True)
+    log = folder / f"run-{socket.gethostname()}-{os.getpid()}.log"
+    print(f"\n##### Mosaicking ({now()}) #####", flush=True)
+    try:
+        IMAGER.run_command(mosaic_command(args, targets), log)
+    except (IMAGER.CommandFailed, OSError) as failure:
+        raise SystemExit(f"Mosaicking stopped: {failure}. See {log}.") from failure
+
+
+def sources_line(found):
+    """What PyBDSF found in a target's images, for its summary."""
+
+    if not found:
+        return ""
+    if found.get("failed"):
+        return "; sources not counted (" + found["failed"] + ")"
+    counts = found.get("counts") or {}
+    return "; sources " + ", ".join(
+        f"{label} {'?' if count is None else count}"
+        for label, count in counts.items()
+    )
+
+
+def polarisation_line(found):
+    """What the Q and U images gave, for a target's summary."""
+
+    if not found:
+        return ""
+    if found.get("failed"):
+        return "; polarisation not made (" + found["failed"] + ")"
+    searched = found.get("sources_searched")
+    polarised = found.get("sources_polarised")
+    return (
+        f"; polarised {'?' if polarised is None else polarised} of "
+        f"{'?' if searched is None else searched} sources"
+        + (f" ({found['near_zero_depth']} near zero depth)"
+           if found.get("near_zero_depth") else "")
+    )
+
+
 def micro(value):
     return "?" if value is None else f"{value * 1e6:.1f}"
 
@@ -854,6 +1274,8 @@ def summary_line(target, entry):
             )
             for extra in (entry.get("extra_images") or {}).values()
         )
+        + sources_line(entry.get("sources_found"))
+        + polarisation_line(entry.get("polarisation"))
     )
 
 
@@ -896,6 +1318,31 @@ def run(args):
                 print(shlex.join(extra_image_command(
                     args, target, "<calibrated>", "<final images>", robust,
                     taper)))
+            if getattr(args, "restore_peeled", True):
+                print(shlex.join(restore_command(args, target))
+                      + "  # when sources were peeled")
+            if getattr(args, "find_sources", True):
+                labels = ["robust_0"] + [
+                    extra_folder_label(args, robust, taper)
+                    for robust, taper in extra_images(args)
+                ]
+                print(shlex.join(sources_command(args, target, [
+                    {"label": label, "image": f"<{label} image>"}
+                    for label in labels
+                ])))
+            if getattr(args, "keep_cross_hand_phase", False) and not getattr(
+                    args, "no_primary_beam", False):
+                print(shlex.join(polarisation_command(
+                    args, target, "<calibrated>", "<robust_0 sources>",
+                    folder)) + "  # the data hold the cross hands")
+        planned = set(wanted)
+        planned.update(
+            name for name in available
+            if (read_json(workdir / name / TARGET_REPORT) or {}).get("finished")
+        )
+        if mosaicking_enabled(args, planned):
+            print(shlex.join(mosaic_command(args, available))
+                  + "  # when there are overlapping finished pointings")
         return None
 
     workdir.mkdir(parents=True, exist_ok=True)
@@ -933,6 +1380,18 @@ def run(args):
                       flush=True)
                 continue
             mine.append(target)
+            if getattr(args, "redo", None):
+                for moved in redo(workdir / target, target, args.redo):
+                    print(f"{target}: set aside {moved}", flush=True)
+                recorded = read_json(workdir / target / TARGET_REPORT)
+                if recorded is not None:
+                    # What described the products set aside goes with them.
+                    for key in ("finished", "failed", "result", "corrected",
+                                "extra_images", "restored", "sources_found",
+                                "polarisation"):
+                        recorded.pop(key, None)
+                    write_json(workdir / target / TARGET_REPORT, recorded)
+                    report["targets"][target] = recorded
 
         def save():
             for name in mine:
@@ -1048,6 +1507,7 @@ def run(args):
             try:
                 stage = "field"
                 source = entry["scans"]["measurement_set"]
+                solve_only = getattr(args, "no_apply_selfcal", False)
                 started_on = recipe_input(folder / "field", target)
                 if started_on is not None and started_on != str(source):
                     raise RuntimeError(
@@ -1055,16 +1515,19 @@ def run(args):
                         f"not on {source}: the scans to use have changed. "
                         "Give --workdir another folder."
                     )
-                field = recipe_result(folder / "field", target)
+                field = recipe_result(folder / "field", target, solve_only)
                 if field is None:
                     step(target, stage, field_command(
                         args, target, source, folder))
-                    field = recipe_result(folder / "field", target)
+                    field = recipe_result(folder / "field", target, solve_only)
                 if field is None:
                     raise RuntimeError("the field's recipe left no image")
 
                 stage = "peel"
                 peel = read_json(folder / "peel" / "peel_report.json") or {}
+                if peel and solve_only and peel.get("input") != str(source):
+                    raise RuntimeError("The existing peel used a different input MS. "
+                                       "Use a separate work folder.")
                 if "chosen" not in peel:
                     step(target, stage, peel_command(
                         args, target, field["measurement_set"], field["name"],
@@ -1079,11 +1542,11 @@ def run(args):
                 stage = "target"
                 result = field
                 if chosen:
-                    result = recipe_result(folder / TARGET_FOLDER, target)
+                    result = recipe_result(folder / TARGET_FOLDER, target, solve_only)
                     if result is None:
                         step(target, stage, target_command(
                             args, target, peel["measurement_set"], folder))
-                        result = recipe_result(folder / TARGET_FOLDER, target)
+                        result = recipe_result(folder / TARGET_FOLDER, target, solve_only)
                     if result is None:
                         raise RuntimeError("the target's recipe left no image")
                 entry["result"] = result
@@ -1139,6 +1602,112 @@ def run(args):
                             "cell_arcsec": cell, "imsize": imsize,
                             "field_arcmin": round(cell * imsize / 60.0, 1),
                         })
+
+                # The peeled sources, put back into each final image at its
+                # own beam. The images made from the peeled data lack them;
+                # these sit beside them, and the search below takes them.
+                if entry.get("sources_out") and getattr(
+                        args, "restore_peeled", True):
+                    stage = "restore"
+                    names = load_restorer().image_names(entry)
+                    if any(not Path(name + "-MFS-image-restored.fits")
+                           .is_file() for name in names):
+                        try:
+                            step(target, stage,
+                                 restore_command(args, target))
+                        except IMAGER.CommandFailed as failure:
+                            entry["running"] = None
+                            entry["restored"] = {
+                                "failed": f"see {folder / 'logs'}/"
+                                          f"{stage}.log: {failure}",
+                            }
+                    if not (entry.get("restored") or {}).get("failed"):
+                        entry["restored"] = {
+                            name: name + "-MFS-image-restored.fits"
+                            for name in names
+                            if Path(name + "-MFS-image-restored.fits")
+                            .is_file()
+                        }
+
+                # The sources in each final image, found with PyBDSF. A
+                # failure here leaves the images as they are: the target
+                # is finished, and the summary says the count is missing.
+                if getattr(args, "find_sources", True):
+                    stage = "sources"
+                    images = load_finder().final_images(entry)
+                    found = read_json(
+                        folder / "sources" / "sources_report.json") or {}
+                    searched = found.get("images") or {}
+                    if any((searched.get(item["label"]) or {}).get("status")
+                           != "success" or searched[item["label"]].get(
+                               "image") != item["image"]
+                           for item in images):
+                        try:
+                            step(target, stage,
+                                 sources_command(args, target, images))
+                        except IMAGER.CommandFailed as failure:
+                            entry["running"] = None
+                            entry["sources_found"] = {
+                                "failed": f"see {folder / 'logs'}/"
+                                          f"{stage}.log: {failure}",
+                            }
+                        found = read_json(
+                            folder / "sources" / "sources_report.json") or {}
+                        searched = found.get("images") or {}
+                    if not (entry.get("sources_found") or {}).get("failed"):
+                        entry["sources_found"] = {
+                            "counts": {
+                                item["label"]: (searched.get(
+                                    item["label"]) or {}).get("sources")
+                                for item in images
+                            },
+                            "catalogues": {
+                                item["label"]: (searched.get(
+                                    item["label"]) or {}).get("catalogue")
+                                for item in images
+                            },
+                            "pybdsf_version": found.get("pybdsf_version"),
+                        }
+
+                # Q and U, and the Faraday depth of each source found
+                # above, where the data hold the cross hands. A failure
+                # here, as in the search for sources, leaves the target
+                # finished.
+                if getattr(args, "keep_cross_hand_phase", False) and not \
+                        getattr(args, "no_primary_beam", False):
+                    stage = "polarisation"
+                    record = folder / POLARISATION_FOLDER / \
+                        "polarisation_report.json"
+                    measured = str(result["measurement_set"]).rstrip("/")
+                    done = read_json(record) or {}
+                    if (done.get("status") != "done"
+                            or done.get("ms") != measured):
+                        try:
+                            step(target, stage, polarisation_command(
+                                args, target, measured, source_list(folder),
+                                folder, scans=(entry.get("scans") or {}).get(
+                                    "kept")))
+                        except IMAGER.CommandFailed as failure:
+                            entry["running"] = None
+                            entry["polarisation"] = {
+                                "failed": f"see {folder / 'logs'}/"
+                                          f"{stage}.log: {failure}",
+                            }
+                        done = read_json(record) or {}
+                    if not (entry.get("polarisation") or {}).get("failed"):
+                        found = done.get("sources") or {}
+                        entry["polarisation"] = {
+                            "report": str(record),
+                            "ionosphere": (done.get("ionosphere") or {}).get(
+                                "mode"),
+                            "catalogue": found.get("catalogue"),
+                            "sources_searched": found.get("searched"),
+                            "sources_polarised": found.get("detected"),
+                            "near_zero_depth": found.get("near_zero_depth"),
+                            "rmsf_fwhm_rad_m2": (done.get("rm_synthesis")
+                                                 or {}).get(
+                                                     "rmsf_fwhm_rad_m2"),
+                        }
                 entry["finished"] = now()
             except (IMAGER.CommandFailed, RuntimeError) as failure:
                 # This target stops here; the others do not wait for it.
@@ -1148,6 +1717,7 @@ def run(args):
             save()
 
         save()
+    finish_mosaics(args, workdir, available)
     print("\n" + "\n".join(report["reading"]))
     print(f"\nReport: {report_path}")
     failed = [
@@ -1179,9 +1749,11 @@ def main(argv=None):
                         "channels")
     parser.add_argument("--channel-range", type=int, nargs=2,
                         metavar=("FIRST", "END"),
-                        help="channels that hold data, END exclusive "
-                        "(needed for uGMRT; for MeerKAT the band's "
-                        "guaranteed channels by default)")
+                        help="channels that hold data, END exclusive, "
+                        "counted in the calibrated data's own order (by "
+                        "default what the products' flagging left at the "
+                        "band's edges; WSClean is given it counted up in "
+                        "frequency)")
     parser.add_argument("--telescope", choices=TELESCOPES,
                         help="default: the telescope the products record")
     parser.add_argument("--scans", nargs="+", metavar="TARGET=SCANS",
@@ -1223,6 +1795,9 @@ def main(argv=None):
                         help="solve no amplitudes in the field and target "
                         "stages, only phases (and delays): for fields too "
                         "faint for amplitude self-calibration")
+    parser.add_argument("--no-apply-selfcal", action="store_true",
+                        help="keep field and target self-calibration tables "
+                        "as diagnostics and peel in the input calibration")
     parser.add_argument("--phase-only-after-peel", action="store_true",
                         help="solve no amplitudes once the bright sources "
                         "are peeled: the field stage as usual, the target "
@@ -1248,6 +1823,41 @@ def main(argv=None):
                         "primary beam's first sidelobe are cleaned too "
                         "(default 1); they go to folders of their own, as "
                         "final_robust_0_taper15_field3")
+    parser.add_argument("--no-restore", action="store_false",
+                        dest="restore_peeled",
+                        help="leave the peeled sources out of the final "
+                        "images; by default restore_peeled.py puts them "
+                        "back, beside the images made without them")
+    parser.add_argument("--no-find-sources", action="store_false",
+                        dest="find_sources",
+                        help="do not search the final images for sources "
+                        "with PyBDSF (find_sources.py)")
+    parser.add_argument("--no-polarisation", action="store_false",
+                        dest="polarisation",
+                        help="for data with cross hands: solve each hand's "
+                        "phase on its own and make no Q and U images, as "
+                        "for data with the parallel hands alone")
+    parser.add_argument("--polarisation-imsize", type=int, default=3072,
+                        help="pixels of the Q and U images (default 3072, "
+                        "the inner field, where the beam leaves enough)")
+    parser.add_argument("--polarisation-channels", type=int, default=24,
+                        help="sub-bands of Q and U for RM synthesis "
+                        "(default 24)")
+    parser.add_argument("--ionosphere-correction", default="auto",
+                        choices=("auto", "visibilities", "images", "off"),
+                        help="how the ionosphere's Faraday rotation is taken "
+                        "out of Q and U, where the products record it "
+                        "(default auto: the visibilities where it changed "
+                        "enough to smear the polarisation, else the images)")
+    parser.add_argument("--keep-rotated", action="store_true",
+                        help="keep the copy of the data turned back by the "
+                        "ionosphere's rotation")
+    parser.add_argument("--no-mosaic", action="store_true",
+                        help="skip the final coadd of overlapping pointings")
+    parser.add_argument("--source-finder", metavar="COMMAND",
+                        help="the command that runs a Python with PyBDSF "
+                        "(default: the first of this Python, the oxkat and "
+                        "the KERN suite containers' that has it)")
     parser.add_argument("--band",
                         help="the band of the primary beam (default B4 for "
                         "uGMRT; for MeerKAT the band the products record)")
@@ -1279,6 +1889,14 @@ def main(argv=None):
     )
     parser.add_argument("--casa", help="the command that runs a Python with "
                         "casatasks; the scripts' own choice if not given")
+    parser.add_argument("--redo", choices=REDO_CHOICES,
+                        help="make again the final images (images), the "
+                        "whole recipe on the peeled data (target), the "
+                        "peeling and all after it (peel), or the field's "
+                        "recipe and all after it (field) of the targets "
+                        "this run takes; what was there is renamed "
+                        "*.superseded.N, not deleted. Give it once: a run "
+                        "given it again starts that work over")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the steps and stop")
     args = parser.parse_args(argv)
@@ -1299,11 +1917,14 @@ def main(argv=None):
     if args.taper_field_scale < 1:
         parser.error("--taper-field-scale must be 1 or more")
     resolve_telescope(args, parser.error)
+    args.keep_cross_hand_phase = polarisation_wanted(args)
     print(
         f"{args.telescope} {args.band}: {args.imsize} pixels of "
         f"{float(args.cell):g}\", channels {args.channel_range[0]} to "
         f"{args.channel_range[1] - 1}"
-        + (f", reference antennas {args.refant}" if args.refant else ""),
+        + (f", reference antennas {args.refant}" if args.refant else "")
+        + ("; cross hands: one phase per antenna, then Q and U"
+           if args.keep_cross_hand_phase else ""),
         flush=True,
     )
     run(args)

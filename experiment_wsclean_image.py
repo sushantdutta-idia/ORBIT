@@ -139,8 +139,49 @@ def unflagged_channel_range(per_channel, spw=0, fully_flagged=0.99):
     return min(channels), max(channels) + 1
 
 
+def channel_frequencies(ms, spw=0):
+    """A window's channel frequencies (Hz) in the data's order, or None."""
+
+    try:
+        from casatools import table
+    except ImportError:
+        return None
+    tool = table()
+    try:
+        tool.open(os.path.join(str(ms), "SPECTRAL_WINDOW"))
+        return [float(value) for value in tool.getcell("CHAN_FREQ", int(spw))]
+    except Exception:
+        return None
+    finally:
+        try:
+            tool.close()
+        except Exception:
+            pass
+
+
+def counted_up(channel_range, frequencies):
+    """A range of channels in the data's order, as WSClean counts them.
+
+    WSClean counts ``-channel-range`` up in frequency, whatever order the
+    data hold the channels in; uGMRT's lower-sideband bands hold them from
+    the top of the band down (Band 3: 514.95 to 315.05 MHz), so there a
+    range read in the data's order is turned round.
+    """
+
+    first, end = channel_range
+    if (frequencies is None or len(frequencies) < 2
+            or float(frequencies[0]) <= float(frequencies[-1])):
+        return first, end
+    total = len(frequencies)
+    return total - end, total - first
+
+
 def measured_channel_range(ms):
-    """The channel range that holds data, read from the Measurement Set."""
+    """The channel range that holds data, read from the Measurement Set.
+
+    flagdata counts the channels in the data's order; the range returned is
+    counted as WSClean counts it (``counted_up``).
+    """
 
     from casatasks import flagdata
 
@@ -152,19 +193,33 @@ def measured_channel_range(ms):
     )
     if not isinstance(summary, dict):
         return None
-    return unflagged_channel_range(summary.get("spw:channel"))
+    found = unflagged_channel_range(summary.get("spw:channel"))
+    if found is None:
+        return None
+    return counted_up(found, channel_frequencies(ms))
 
 
 # ---------------------------------------------------------------------------
 # WSClean
 # ---------------------------------------------------------------------------
 
-def wsclean_capabilities(prefix):
+# How often WSClean is asked for its version before it is taken not to be
+# there, and the pause between. A container that does not start answers
+# nothing: on 2026-11-26 one such question to wsclean-latest.sif went
+# unanswered and stopped 39_077_05APR21's field stage after ten good rounds,
+# while every other step on the same container, before and after, ran.
+PROBE_ATTEMPTS = 3
+PROBE_PAUSE_SECONDS = 60
+
+
+def wsclean_capabilities(prefix, attempts=PROBE_ATTEMPTS,
+                         pause=PROBE_PAUSE_SECONDS):
     """The version of a WSClean and the options its help lists.
 
     Option names have changed between releases (``-use-wgridder`` became
     ``-gridder wgridder``), and a rejected option stops WSClean only after
-    it has been launched. Asking first costs two seconds.
+    it has been launched. Asking first costs two seconds. No answer at all
+    is asked again, ``attempts`` times in all, ``pause`` seconds apart.
     """
 
     def output(arguments):
@@ -180,12 +235,24 @@ def wsclean_capabilities(prefix):
             return ""
         return done.stdout or ""
 
-    found = re.search(r"WSClean version (\d+)\.(\d+)", output(["--version"]))
-    options = set(re.findall(r"(?m)^(-[a-z][a-z0-9-]+)", output([])))
+    for attempt in range(max(1, int(attempts))):
+        found = re.search(
+            r"WSClean version (\d+)\.(\d+)", output(["--version"]))
+        options = set(re.findall(r"(?m)^(-[a-z][a-z0-9-]+)", output([])))
+        # A help text that lists almost nothing was not a help text.
+        options = options if len(options) >= 20 else set()
+        if found or options:
+            break
+        if attempt + 1 < attempts:
+            print(
+                f"WSClean did not answer ({' '.join(prefix)} --version); "
+                f"asking again in {pause:g} s.",
+                flush=True,
+            )
+            time.sleep(pause)
     return {
         "version": (int(found.group(1)), int(found.group(2))) if found else None,
-        # A help text that lists almost nothing was not a help text.
-        "options": options if len(options) >= 20 else set(),
+        "options": options,
     }
 
 
@@ -266,25 +333,60 @@ def describe(features):
     if features.get("scales"):
         names["multiscale"] = f"multi-scale to {max(features['scales'])} px"
     kept = [names[key] for key in FEATURES if features[key]]
-    return ", ".join(kept) if kept else "plain joined-channel clean"
+    described = ", ".join(kept) if kept else "plain joined-channel clean"
+    if features.get("edge_mask"):
+        described += ", edges left out"
+    if features.get("shallow"):
+        described += f", cleaned to {SHALLOW_THRESHOLD:g} sigma"
+    if features.get("parallel", True) is False:
+        described += ", whole image (no parallel deconvolution)"
+    return described
 
 
 # Fewest scales a multi-scale clean is left with after one diverged.
 FEWEST_SCALES = 3
 
 
+# The share of the image's width, on each side, that a clean with its edges
+# left out does not put components in.
+EDGE_MASK_FRACTION = 0.05
+# The threshold, in units of the noise, of a clean made shallower.
+SHALLOW_THRESHOLD = 3.0
+
+
 def calmer(features, scales):
     """The deconvolution to try after one that diverged, or None.
 
+    In order, each keeping the ones before: a threshold that follows the
+    local noise (-local-rms) where the clean had one noise for the whole
+    image; the image's edges left out of the clean (a mask without its
+    outer EDGE_MASK_FRACTION on each side); a clean that stops at
+    SHALLOW_THRESHOLD times the noise; then the largest scale, and with
+    fewer than three left multi-scale, as before.
+
+    The COSMOS-200hr runaways (uGMRT Band 3, WSClean 3.6, November 2026)
+    are what peeling left of the field's brightest source, 74 mJy/beam
+    apparent 61 arcmin out: its sidelobes cross the 8192-pixel finals as
+    straight spokes, and it lies just beyond the edge of the 3072-pixel
+    models, where 43.5 of 26JAN21's 44.3 Jy of components sat within 150
+    pixels of that edge (Stokes V, never cleaned: 106 uJy/beam rms along
+    it, 14.5 in the middle). With one threshold of 1 sigma for the whole
+    image that structure enters the mask and nothing in the image can model
+    it. Cleaning whole instead of in sub-images, and fewer scales, ran away
+    the same way (25DEC20, 26JAN21, 09FEB21, 03APR21, 19FEB21).
+
     G0213-0251's robust-0.5 image (Band 4, one 22-minute scan, 2026-10-29)
     diverged from its fourth major iteration: the 30-pixel scale took
-    components of tens of Jy, the residual's noise went from 59 uJy/beam to
-    19 mJy/beam, and the image came out 2200 times the noise of the data.
-    Its robust-0 image of the same data, with the same scales, did not. The
-    largest scale goes first; with fewer than three scales left,
-    multi-scale goes.
+    components of tens of Jy, and the image came out 2200 times the noise of
+    the data; its robust-0 image, with the same scales, did not.
     """
 
+    if not features["local_rms"]:
+        return dict(features, local_rms=True)
+    if not features.get("edge_mask") and not features.get("edge_mask_refused"):
+        return dict(features, edge_mask=True)
+    if not features.get("shallow"):
+        return dict(features, shallow=True)
     if not features["multiscale"]:
         return None
     kept = sorted(features.get("scales") or scales)[:-1]
@@ -295,6 +397,118 @@ def calmer(features, scales):
     else:
         gentler["scales"] = kept
     return gentler
+
+
+def edge_mask_path(workdir, imsize):
+    """Where the mask without the image's edges is kept for a run."""
+
+    return Path(workdir) / f"edge_mask_{int(imsize)}.fits"
+
+
+def write_edge_mask(path, template, fraction=EDGE_MASK_FRACTION):
+    """A clean mask on ``template``'s grid without its outer edges.
+
+    The header is the template's own (an image of the same run, so the same
+    grid): ones inside, zeros in a border of ``fraction`` of each axis.
+    Returns the border's width in pixels.
+    """
+
+    import numpy as np
+
+    raw = Path(template).read_bytes()
+    header_end = None
+    for block in range(0, len(raw), 2880):
+        for start in range(block, block + 2880, 80):
+            if raw[start:start + 8].decode("ascii", "replace").strip() == "END":
+                header_end = block + 2880
+                break
+        if header_end:
+            break
+    if header_end is None:
+        raise ValueError(f"{template} has no FITS header end")
+    cards = {}
+    for start in range(0, header_end, 80):
+        card = raw[start:start + 80].decode("ascii", "replace")
+        if card[8:10] == "= ":
+            cards[card[:8].strip()] = card[10:].split("/")[0].strip()
+    bitpix = int(cards["BITPIX"])
+    dtype = {-32: ">f4", -64: ">f8"}[bitpix]
+    nx, ny = int(cards["NAXIS1"]), int(cards["NAXIS2"])
+    border = max(1, int(round(fraction * min(nx, ny))))
+    plane = np.zeros((ny, nx), dtype=dtype)
+    plane[border:ny - border, border:nx - border] = 1.0
+    data = plane.tobytes()
+    data += b"\0" * (-len(data) % 2880)
+    scratch = Path(path).with_name(Path(path).name + ".tmp")
+    scratch.write_bytes(raw[:header_end] + data)
+    scratch.replace(path)
+    return border
+
+
+# A clean that ends, with neither sign above, and leaves an image that is
+# no image: the COSMOS-200hr runaways that came through so (39_077_03APR21's
+# robust 0, 19FEB21's robust 0 and 0.25 cleaned whole; 2026-11-30) stood at
+# 32 to 122 times the noise of their data, with a negative beside the
+# brightest sources -91% to -103% of their peaks.
+#
+# The negative is what tells. Of the campaign's 284 images (2026-12-08), the
+# 13 that were no image went to -76% to -115% beside their sources, at 2.2
+# to 122 times the noise of their data; the other 271 never deeper than
+# -19%. Those 271 stood at up to 1.81 times (final images), 2.05 (8192-pixel
+# models) and 3.09 (3072-pixel models): a 3072-pixel model takes in the
+# sidelobes of a source beyond its edge that no clean inside it can take
+# out. Called no image at three times, 39_077_26JAN21's second amplitude
+# model came out at 3.1 to 3.2 times with every remedy and its chain
+# stopped (2026-12-05). The noise is kept as a second sign, at ten times.
+#
+# Neither of those 284 was an image of peeling, whose data are one source
+# and what the subtraction of the field around it left (--extracted). The
+# "sources" beside the peeled one are those leftovers, as deep below as
+# they stand above. Of 1125 images of peeling (27 runs, 2026-12-08), 83
+# that cleaned at up to 2.3 times the noise of their data went to -51% to
+# -350% beside their sources: 09FEB21's first source, before -107% and at
+# the end -120%, on the campaign's best night. The five above ten times the
+# noise (12.8 to 75) were runaways: later rounds of the same source came
+# back to 1.2 to 2.3 times. On 2026-12-08 every remedy left 39_077_06FEB21's
+# first source at -98% and its chain stopped. An image of peeling is judged
+# by its noise alone.
+BROKEN_NOISE_RATIO = 10.0
+BROKEN_NEGATIVE = -0.5
+
+
+def broken_image(report, names, negative=True):
+    """Why the Stokes I image just made is no image, or None.
+
+    ``negative`` False leaves out the sign of the negative beside the
+    brightest sources, for an image of one source taken out of a field.
+    Without numpy, or without the images to tell by, nothing is said.
+    """
+
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        return None
+    image = product(names["I"], "image")
+    if image is None:
+        return None
+    plane = fits_plane(image)
+    rms = DIAGNOSTICS.robust_rms(plane)
+    noise = data_noise_of(report).get("robust_rms_Jy_beam")
+    if noise and rms and rms > BROKEN_NOISE_RATIO * noise:
+        return (
+            f"the clean ended, but the image is at {rms * 1e6:.1f} uJy/beam, "
+            f"{rms / noise:.1f} times the noise of the data"
+        )
+    if not negative:
+        return None
+    asymmetry = source_asymmetry(plane)
+    if asymmetry and asymmetry["deepest_negative_median"] < BROKEN_NEGATIVE:
+        return (
+            "the clean ended, but beside the brightest sources the image "
+            f"goes to {100 * asymmetry['deepest_negative_median']:.0f}% of "
+            "their peaks"
+        )
+    return None
 
 
 def correlations_of(outdir):
@@ -395,13 +609,19 @@ def wsclean_command(args, ms, name, imsize, cell, channel_range, stokes,
         # The noise of the data under this weighting; nothing to clean.
         return command + ["-niter", "0", str(ms)]
 
+    threshold = float(args.auto_threshold)
+    if features.get("shallow"):
+        threshold = max(threshold, SHALLOW_THRESHOLD)
     command += [
         "-niter", str(int(args.niter)),
         "-nmiter", str(int(args.nmiter)),
         "-mgain", f"{float(args.mgain):g}",
         "-auto-mask", f"{float(args.auto_mask):g}",
-        "-auto-threshold", f"{float(args.auto_threshold):g}",
+        "-auto-threshold", f"{threshold:g}",
     ]
+    if features.get("edge_mask"):
+        command += ["-fits-mask", str(edge_mask_path(Path(name).parent,
+                                                     imsize))]
     if features["spectral_fit"]:
         command += ["-fit-spectral-pol", str(int(args.spectral_terms))]
     if args.no_negative:
@@ -411,6 +631,9 @@ def wsclean_command(args, ms, name, imsize, cell, channel_range, stokes,
     if features["local_rms"] and supported(capabilities, "-local-rms"):
         command.append("-local-rms")
     parallel = parallel_deconvolution_size(args, capabilities)
+    if features.get("parallel", True) is False:
+        # A clean that ran away in one sub-image is made whole instead.
+        parallel = 0
     if parallel and supported(capabilities, "-parallel-deconvolution"):
         command += ["-parallel-deconvolution", str(parallel)]
     if features["multiscale"]:
@@ -461,6 +684,25 @@ JANSKY = {"nJy": 1e-9, "mJy": 1e-3, "µJy": 1e-6, "μJy": 1e-6,
 # it went 58.6, 62.9, 109, 258, 769 uJy/beam and on to 19 mJy/beam.
 DIVERGED_RISE = 2.0
 
+# WSClean's words when its clean has run into -niter: the parallel
+# deconvolution's, then the whole image's. Not "Cleaning finished because
+# maximum number of iterations was reached.", which a sub-image says at
+# every major iteration of a parallel clean that converges.
+OUT_OF_ITERATIONS = re.compile(
+    r"nr\. of iterations reached"
+    r"|[Mm]aximum number of minor deconvolution iterations was reached"
+)
+ITERATION = re.compile(r"Iteration (\d+), scale")
+
+# A clean that comes near its -niter has run away as well. No COSMOS-200hr
+# clean that converged took more than 192,000 of its 500,000 iterations
+# (November 2026); those of 2026-12-08, on the local noise, 1,800 to
+# 32,000. 39_077_16FEB21's second half, robust 0.25 (2026-12-08), cleaned
+# +-2 mJy/beam back and forth on one pixel to iteration 470,000 and then
+# stopped on the auto-mask's rule, short of the 500,000: 28.8 uJy/beam, 1.73
+# times the noise of its data, where its robust 0 had converged at 1.19.
+RUNAWAY_FRACTION = 0.6
+
 
 class DivergenceWatch:
     """Reads WSClean's output as it comes; says when the clean diverges.
@@ -470,13 +712,45 @@ class DivergenceWatch:
     taking out sky, and it does not come back: WSClean's own reset of a
     sub-image that diverged did not stop it. Stopping there saves the hour
     such a run goes on for and lets a gentler clean have the time.
+
+    A clean that uses every iteration it was given (``niter``) has run
+    away too. The 34 COSMOS-200hr images (Band 3, November 2026) whose
+    clean converged took 26,000 to 192,000 of their 500,000; the 16 that
+    came out at 1.3 to 30 times the noise of their data had all used the
+    500,000, cleaning components of up to +-1.1 Jy/beam on the sidelobes of
+    a source they could not model, mostly in their last major iteration,
+    after which there is no next one for the noise to rise in. One that
+    passes RUNAWAY_FRACTION of them is stopped there: it can end short of
+    the last on WSClean's own rule and leave an image that passes for one.
     """
 
-    def __init__(self, rise=DIVERGED_RISE):
+    def __init__(self, rise=DIVERGED_RISE, niter=None):
         self.rise = rise
+        self.niter = int(niter) if niter else None
+        self.most = (max(1, int(RUNAWAY_FRACTION * self.niter))
+                     if self.niter else None)
         self.noise = []
 
+    def out_of_iterations(self):
+        limit = f" ({self.niter})" if self.niter else ""
+        return (
+            f"the clean used all its iterations{limit}, which a clean that "
+            "converges does not come near: it ran away"
+        )
+
     def __call__(self, line):
+        if OUT_OF_ITERATIONS.search(line):
+            return self.out_of_iterations()
+        if self.niter:
+            counted = ITERATION.search(line)
+            if counted and int(counted.group(1)) >= self.niter:
+                return self.out_of_iterations()
+            if counted and int(counted.group(1)) >= self.most:
+                return (
+                    f"the clean passed {self.most} of its {self.niter} "
+                    "iterations, which a clean that converges does not come "
+                    "near: it ran away"
+                )
         found = NOISE_ESTIMATE.search(line)
         if found is None:
             return None
@@ -556,12 +830,13 @@ def product(name, kind):
     return None
 
 
-def fits_plane(path):
+def fits_plane(path, *, with_header=False):
     """First plane of a FITS image as a 2-D array indexed [x, y].
 
     WSClean writes plain single-HDU images, which numpy reads directly:
     80-character header cards in 2880-byte blocks, then big-endian pixels
-    with the first axis varying fastest. No astropy or CASA is needed.
+    with the first axis varying fastest. With ``with_header``, return the
+    plane and the FITS header cards. No astropy or CASA is needed.
     """
 
     import numpy as np
@@ -600,7 +875,7 @@ def fits_plane(path):
         header.get("BZERO", 0.0)
     )
     # FITS rows are declination; the CASA tools index [x, y].
-    return plane.T
+    return (plane.T, header) if with_header else plane.T
 
 
 def read_image(path):
@@ -1653,6 +1928,8 @@ def make(args, claims):
         },
         "reference_image": str(reference_image) if have_reference else None,
     }
+    if getattr(args, "extracted", False):
+        report["extracted"] = True
     save(report)
 
     if noise:
@@ -1677,9 +1954,47 @@ def make(args, claims):
     report["stokes_i_attempts"] = []
     ladder = feature_ladder(args)
     index = -1
+
+    def retreat(features, attempt, log_path, kind):
+        """Put the next calmer set-up after this rung; False if none is left.
+
+        The log of what went wrong is kept under ``kind`` and the rung's
+        number; what it left of the image is cleared.
+        """
+
+        nonlocal ladder
+        gentler = calmer(features, args.scales)
+        if gentler is None:
+            return False
+        if log_path.exists():
+            log_path.replace(
+                workdir / f"wsclean_{label}_I.{kind}{index + 1}.log")
+        for path in workdir.glob(names["I"].name + "-*"):
+            path.unlink()
+        ladder = ladder[:index + 1] + [gentler] + [
+            rung for rung in ladder[index + 1:] if rung != gentler
+        ]
+        print(f"\nTrying again with: {describe(gentler)}.", flush=True)
+        return True
+
     while index + 1 < len(ladder):
         index += 1
         features = ladder[index]
+        if features.get("edge_mask"):
+            # The mask goes on the grid of this run's own noise image.
+            template = (product(names["noise"], "image")
+                        or product(names["noise"], "dirty")
+                        if names.get("noise") is not None else None)
+            try:
+                if template is None:
+                    raise ValueError("no image of this run's grid to copy")
+                write_edge_mask(edge_mask_path(workdir, imsize), template)
+            except (ImportError, OSError, ValueError, KeyError) as reason:
+                # Without a mask, the set-up after it, without its edges.
+                features = dict(features, edge_mask=False,
+                                edge_mask_refused=True)
+                ladder[index] = features
+                print(f"\nNo mask without the edges ({reason}).", flush=True)
         command = wsclean_command(
             args, ms, names["I"], imsize, cell, channel_range, "I",
             temp_dir, capabilities, features,
@@ -1694,30 +2009,25 @@ def make(args, claims):
               flush=True)
         log_path = workdir / f"wsclean_{label}_I.log"
         try:
-            run_command(command, log_path, watch=DivergenceWatch())
+            run_command(command, log_path,
+                        watch=DivergenceWatch(niter=args.niter))
         except Diverged as failure:
             attempt["outcome"] = f"diverged: {failure}"
             save(report)
-            gentler = calmer(features, args.scales)
-            if gentler is None:
+            print("\nWSClean's clean diverged.", flush=True)
+            if not retreat(features, attempt, log_path, "diverged"):
                 raise
-            # Keep the log of what diverged; clear what it left.
-            log_path.replace(
-                workdir / f"wsclean_{label}_I.diverged{index + 1}.log")
-            for path in workdir.glob(names["I"].name + "-*"):
-                path.unlink()
-            ladder = ladder[:index + 1] + [gentler] + [
-                rung for rung in ladder[index + 1:] if rung != gentler
-            ]
-            print(
-                f"\nWSClean's clean diverged. Trying again with: "
-                f"{describe(gentler)}.",
-                flush=True,
-            )
             continue
         except CommandFailed as failure:
             attempt["outcome"] = f"failed: {failure}"
             save(report)
+            if features.get("edge_mask") and not failure.crashed:
+                # This WSClean would not take the mask: go on without it.
+                ladder[index] = dict(features, edge_mask=False,
+                                     edge_mask_refused=True)
+                if retreat(ladder[index], attempt, log_path, "refused"):
+                    continue
+                raise
             if not failure.crashed or index + 1 == len(ladder):
                 raise
             # Keep the log of the crash; clear what it left of the image.
@@ -1729,6 +2039,15 @@ def make(args, claims):
                 f"with: {describe(ladder[index + 1])}.",
                 flush=True,
             )
+            continue
+        broken = broken_image(
+            report, names, negative=not getattr(args, "extracted", False))
+        if broken:
+            attempt["outcome"] = f"diverged: {broken}"
+            save(report)
+            print(f"\nWSClean's image is no image: {broken}.", flush=True)
+            if not retreat(features, attempt, log_path, "diverged"):
+                raise Diverged(broken)
             continue
         attempt["outcome"] = "completed"
         break
@@ -1803,6 +2122,13 @@ def main(argv=None):
                         "brightest sources between them")
     parser.add_argument("--no-negative", action="store_true",
                         help="clean with positive components only")
+    parser.add_argument("--extracted", action="store_true",
+                        help="the data are one source and what is left of "
+                        "the field taken out around it, as in peeling: "
+                        "the sources beside it are leftovers of that "
+                        "subtraction, so a clean that ends is judged no "
+                        "image by its noise alone, not by the negative "
+                        "beside them")
     parser.add_argument("--write-model", action="store_true",
                         help="let WSClean write the Stokes I model to "
                         "MODEL_DATA of the Measurement Set (a copy, not a "

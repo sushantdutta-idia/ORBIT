@@ -42,6 +42,10 @@ of the Measurement Set and never writes to the one it is given. A run that
 is interrupted continues from the last finished step when the same command
 is given again.
 
+With --solve-only each distinct solve runs once against the input data.
+The tables are diagnostic. The final image and downstream stages use the
+input MS in its original calibration.
+
 Example::
 
     python3 selfcal_recipe.py --target G0212-0335 \\
@@ -137,6 +141,19 @@ def rounds_of(stage):
     return [f"{stage['id']}{turn}" for turn in range(1, most + 1)]
 
 
+def diagnostic_plan(plan):
+    """Fit each requested configuration once on the same working MS."""
+
+    steps = []
+    for stage in plan:
+        step = dict(stage, most=1)
+        if steps and steps[-1]["model"] == step["model"]:
+            # Solving only writes tables, so MODEL_DATA still holds this sky.
+            step["model_from"] = steps[-1].get("model_from", steps[-1]["id"])
+        steps.append(step)
+    return steps
+
+
 def now():
     return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
 
@@ -170,6 +187,10 @@ def image_options(args, imsize=None):
         ]
     else:
         options.append("--all-channels")
+    if getattr(args, "extracted", False):
+        # One source and the leftovers of the field around it: the imager
+        # judges a finished clean by its noise alone (finding 189).
+        options.append("--extracted")
     return options
 
 
@@ -223,17 +244,24 @@ def image_command(args, ms, workdir, imsize=None):
     ]
 
 
-def solve_command(args, ms, solve):
-    """The CASA step: solve against MODEL_DATA, apply, write a new copy."""
+def solve_command(args, ms, solve, suffix="_solved"):
+    """Run CASA against MODEL_DATA and optionally apply the solution."""
 
     command = shlex.split(args.casa) + [
         str(Path(SCRIPT_DIR) / "experiment_phase_offsets.py"),
         "--ms", str(ms),
-        "--suffix", "_solved",
+        "--suffix", suffix,
         "--overwrite",
         "--refant", args.refant,
     ]
+    if getattr(args, "solve_only", False):
+        command.append("--solve-only")
     detrend = float(getattr(args, "amplitude_detrend", AMPLITUDE_DETREND) or 0)
+    if getattr(args, "keep_cross_hand_phase", False):
+        # Data with cross hands: both hands of an antenna take one phase,
+        # so that the phase between them stays as the calibration of the
+        # polarisation left it.
+        command.append("--keep-cross-hand-phase")
     if solve.get("bandpass"):
         return command + [
             "--bandpass", str(int(args.bandpass_channels)),
@@ -259,13 +287,13 @@ def solve_command(args, ms, solve):
     return command
 
 
-def solved_products(ms):
+def solved_products(ms, suffix="_solved"):
     """Where the solve step leaves its copy of the data and its report."""
 
     ms = Path(ms)
     return (
-        ms.with_name(ms.stem + "_solved" + ms.suffix),
-        ms.with_name(ms.stem + "_solved.json"),
+        ms.with_name(ms.stem + suffix + ms.suffix),
+        ms.with_name(ms.stem + suffix + ".json"),
     )
 
 
@@ -640,7 +668,9 @@ def reading(report):
                 + "/".join(f"{value:.2f}" for value in solve["rescaled"])
                 + " set back to 1, so the flux scale stays the calibrators'"
             )
-        if not solve.get("applied"):
+        if report.get("solve_only") and solve.get("antennas_solved"):
+            parts.append("diagnostic table saved")
+        elif not solve.get("applied"):
             parts.append("NOTHING APPLIED: no antenna had a solution")
         lines.append(f"{entry['id']}: " + "; ".join(parts) + ".")
     final = report.get("final") or {}
@@ -673,10 +703,14 @@ def print_plan(args, plan, source, root):
             )
             print(f"# {stage['id']}: up to {len(names)} times, until {limits}")
         images = root / "images" / names[0]
-        print(shlex.join(model_command(args, ms, images, stage["model"])))
-        print(shlex.join(solve_command(args, ms, stage["solve"])))
+        if "model_from" not in stage:
+            print(shlex.join(model_command(args, ms, images, stage["model"])))
+        suffix = (f"_{names[0]}_diagnostic"
+                  if getattr(args, "solve_only", False) else "_solved")
+        print(shlex.join(solve_command(args, ms, stage["solve"], suffix)))
     print(shlex.join(image_command(
-        args, ms, root / "images" / "final", args.final_imsize
+        args, source if getattr(args, "solve_only", False) else ms,
+        root / "images" / "final", args.final_imsize
     )))
 
 
@@ -692,6 +726,8 @@ def run(args, plan=DEFAULT_PLAN):
         )
     if IMAGER.inside(source, root):
         raise SystemExit(f"{source} is inside the work folder {root}.")
+    if getattr(args, "solve_only", False):
+        plan = diagnostic_plan(plan)
     if args.dry_run:
         print_plan(args, plan, source, root)
         return None
@@ -723,10 +759,15 @@ def follow(args, plan, source, root):
 
     report_path = root / REPORT_NAME
     label = robust_label(args.robust)
+    solve_only = getattr(args, "solve_only", False)
     report = read_json(report_path) or {
         "target": args.target, "input": str(source),
+        "solve_only": solve_only,
         "done": [], "times": {}, "rounds": [],
     }
+    if report.get("solve_only", False) != solve_only:
+        raise SystemExit(f"The gain application mode has changed in {root}. "
+                         "Use a separate work folder.")
     if report.get("input") != str(source):
         raise SystemExit(
             f"{root} holds a run on {report.get('input')}, not {source}. "
@@ -814,45 +855,61 @@ def follow(args, plan, source, root):
             following = root / f"round{count + 1}.ms"
 
             if not done(f"{name}:model"):
-                step(name, f"model for {current.name}",
-                     model_command(args, current, images, stage["model"]))
-                if "core" in stage["model"]:
-                    entry["model"] = model_findings(read_json(
-                        images / args.target / f"coremodel_{label}.json"
-                    ))
+                if "model_from" in stage:
+                    entry["model_from"] = stage["model_from"]
                 else:
-                    entry["image"] = image_findings(read_json(
-                        images / args.target / f"wsclean_{label}.json"
-                    ))
+                    step(name, f"model for {current.name}",
+                         model_command(args, current, images, stage["model"]))
+                    if "core" in stage["model"]:
+                        entry["model"] = model_findings(read_json(
+                            images / args.target / f"coremodel_{label}.json"
+                        ))
+                    else:
+                        entry["image"] = image_findings(read_json(
+                            images / args.target / f"wsclean_{label}.json"
+                        ))
                 mark(f"{name}:model")
 
             if not done(f"{name}:solve"):
+                suffix = f"_{name}_diagnostic" if solve_only else "_solved"
                 step(name, f"solve on {current.name}",
-                     solve_command(args, current, stage["solve"]))
-                solved, solve_report = solved_products(current)
-                entry["solve"] = solve_findings(read_json(solve_report))
-                if not solved.is_dir():
+                     solve_command(args, current, stage["solve"], suffix))
+                solved, solve_report = solved_products(current, suffix)
+                saved = read_json(solve_report) or {}
+                entry["solve"] = solve_findings(saved)
+                if solve_only:
+                    if not saved.get("solve_only") or entry["solve"]["applied"]:
+                        raise SystemExit(f"Expected a diagnostic solve in {solve_report}.")
+                    entry["solve"]["caltable"] = saved["caltable"]
+                elif not solved.is_dir():
                     save()
                     raise SystemExit(
                         f"\nThe solve of '{name}' applied nothing: no antenna "
                         f"had a solution. See {root / 'logs'}."
                     )
-                if following.exists():
-                    shutil.rmtree(following)
-                solved.rename(following)
+                else:
+                    if following.exists():
+                        shutil.rmtree(following)
+                    solved.rename(following)
                 mark(f"{name}:solve")
 
+            if args.tidy:
+                tidy_images(images / args.target)
+            if solve_only:
+                continue
             if not args.keep_intermediate and current.exists():
                 # This round's input has served: with its model and its
                 # corrected columns it is three times the size of the data.
                 shutil.rmtree(current)
-            if args.tidy:
-                tidy_images(images / args.target)
             count += 1
             current = following
             if settled(entry.get("solve") or {}, stage.get("until")):
                 break
 
+    if solve_only:
+        if not args.keep_intermediate and current.is_dir():
+            shutil.rmtree(current)
+        current = source
     report["calibrated_measurement_set"] = str(current)
     if not done("final:image"):
         step("final", f"image of {current.name}",
@@ -964,9 +1021,23 @@ def main(argv=None):
                         "the cores-only amplitude rounds and the bandpass "
                         "round are left out; for a field too faint for "
                         "amplitudes")
+    parser.add_argument("--keep-cross-hand-phase", action="store_true",
+                        help="every solve gives both hands of an antenna "
+                        "one phase and one delay: for data with cross "
+                        "hands, whose polarisation the calibration stage "
+                        "calibrated")
     parser.add_argument("--image-first", action="store_true",
                         help="image the data before any round as well, to "
                         "compare the result with")
+    parser.add_argument("--extracted", action="store_true",
+                        help="the data are one source and what is left of "
+                        "the field taken out around it (peeling): every "
+                        "image is judged by its noise alone, since the "
+                        "sources beside it are leftovers of the "
+                        "subtraction, as deep below as above")
+    parser.add_argument("--solve-only", action="store_true",
+                        help="save each diagnostic gain table once and "
+                        "image the input MS with its existing calibration")
     parser.add_argument("--scales", type=int, nargs="+",
                         default=[0, 5, 15, 30])
     parser.add_argument("--auto-threshold", type=float, default=1.0)

@@ -28,6 +28,13 @@ bandpass at all: only a phase and an amplitude per antenna are solved
 towards it. Whatever a solve towards one source cannot solve is left as it
 is, never flagged: the data are the whole field's.
 
+With ``--auto-sources`` the pre-peel image and its residual set the
+extraction radius of each source. ORBIT measures the connected source
+and coherent artefacts, pads by one restoring beam and chooses the
+smallest suitable radius from 1 to 4 arcmin. The protected centre and
+separate bright peaks can limit that radius. The plan is saved before the
+first extraction so resumed runs use the same apertures.
+
 Example::
 
     python3 peel_sources.py --target G0212-0335 \\
@@ -36,6 +43,8 @@ Example::
         --channel-range 51 768 \\
         --source 3162 4227 6 30 --source 1641 2103 4 60
 """
+
+# Author: Sushant Dutta
 
 import os
 import sys
@@ -47,8 +56,10 @@ if sys.path and os.path.abspath(sys.path[0]) == SCRIPT_DIR:
     sys.path.pop(0)
 
 import argparse
+import contextlib
 import importlib.util
 import json
+import math
 import shlex
 import shutil
 import time
@@ -65,6 +76,7 @@ REPORT_NAME = "peel_report.json"
 # were given back as the rest of the field (finding 136).
 DISC_FOR_MJY = 30.0
 MOST_DISC = 3.0
+EXTRACTION_ARCMIN = (1, 2, 3, 4)
 
 
 def load_imager():
@@ -152,6 +164,10 @@ def recipe_command(args, name, source):
         "--memory-gb", f"{float(args.memory_gb):g}",
         *parallel_options(args),
         "--image-first",
+        # The data are the source and what the subtraction of the field
+        # left around it: those leftovers stand beside it as deep below as
+        # above, so an image is judged by its noise alone (finding 189).
+        "--extracted",
         # The field is calibrated already: against a cores-only model a
         # source with anything around its cores has its phases moved, and
         # the image of every source so solved was no better for those
@@ -173,6 +189,7 @@ def recipe_command(args, name, source):
 def peel_command(args, name, source, gone):
     return script("experiment_extract_source.py") + [
         "--peel", str(Path(args.workdir) / f"recipe_{name}" / args.target),
+        "--original-ms", str(Path(args.workdir) / name / f"{name}.ms"),
         "--models", str(args.models),
         "--pixel", str(source["x"]), str(source["y"]),
         "--radius", str(radius_of(args, source)),
@@ -239,6 +256,8 @@ def choose_sources(plane, cell_arcsec, above_mjy, keep_arcmin, most,
     one goes out with it and is not taken on its own.
     """
 
+    if int(most) <= 0:
+        return []
     nx, ny = plane.shape
     keep_pixels = float(keep_arcmin) * 60.0 / float(cell_arcsec)
     chosen = []
@@ -270,12 +289,311 @@ def choose_sources(plane, cell_arcsec, above_mjy, keep_arcmin, most,
     return chosen
 
 
+def connected_regions(allowed, seeds):
+    """Pixels of each 8-connected island that contains at least one seed."""
+
+    import numpy as np
+
+    seen = np.zeros(allowed.shape, dtype=bool)
+    nx, ny = allowed.shape
+    for x, y in seeds:
+        if not allowed[x, y] or seen[x, y]:
+            continue
+        seen[x, y] = True
+        pending = [(x, y)]
+        region = []
+        while pending:
+            x, y = pending.pop()
+            region.append((x, y))
+            for i in range(max(0, x - 1), min(nx, x + 2)):
+                for j in range(max(0, y - 1), min(ny, y + 2)):
+                    if allowed[i, j] and not seen[i, j]:
+                        seen[i, j] = True
+                        pending.append((i, j))
+        yield tuple(np.asarray(region).T)
+
+
+def source_neighbourhood(plane, residual, x, y, radius, cell):
+    """Measure the source island and its local residual noise."""
+
+    import numpy as np
+
+    reach = radius + math.ceil(60.0 / cell)
+    x0, y0 = max(0, x - reach), max(0, y - reach)
+    x1, y1 = min(plane.shape[0], x + reach + 1), min(plane.shape[1], y + reach + 1)
+    xx, yy = np.ogrid[x0:x1, y0:y1]
+    distance = np.hypot(xx - x, yy - y)
+    apparent, error = plane[x0:x1, y0:y1], residual[x0:x1, y0:y1]
+    valid = np.isfinite(apparent) & np.isfinite(error)
+    background = valid & (distance > radius)
+    if not background.any():
+        background = valid & (distance > 0.75 * distance.max())
+    noise = IMAGER.DIAGNOSTICS.robust_rms(error[background])
+    if noise is not None and (not math.isfinite(noise) or noise <= 0):
+        noise = None
+    footprint = np.zeros(apparent.shape, dtype=bool)
+    centred = negative = None
+    if noise:
+        centred = error - np.median(error[background])
+        model = apparent - error
+        model -= np.median(model[background])
+        near = valid & (distance <= radius)
+        peak = (x - x0, y - y0)
+        # A restored image minus its residual isolates the convolved CLEAN
+        # model. Use the apparent emission when the peak was left uncleaned.
+        signal = model if model[peak] > 3 * noise else apparent - np.median(apparent[background])
+        pixels = next(connected_regions(near & (signal > 3 * noise), [peak]), None)
+        if pixels is not None:
+            footprint[pixels] = True
+        # Negative features can also have been incorporated in the CLEAN
+        # model. Positive model emission is handled by the source island.
+        negative = np.maximum(-centred, np.median(apparent[background]) - apparent)
+    extent = float(distance[footprint].max()) if footprint.any() else 0.0
+    fx, fy = np.nonzero(footprint)
+    return {"x": x, "y": y, "x0": x0, "y0": y0, "distance": distance,
+            "footprint": footprint, "extent": extent, "noise": noise,
+            "emission_pixels": (fx + x0, fy + y0),
+            "residual": centred, "negative": negative}
+
+
+def artefact_extent(source, candidates, radius, beam_area):
+    """Furthest beam-sized 3-sigma residual island with a 5-sigma peak."""
+
+    import numpy as np
+
+    if not source["noise"]:
+        return 0.0
+    distance = source["distance"]
+    ours = distance <= radius
+    x0, y0 = source["x0"], source["y0"]
+    xx, yy = np.ogrid[x0:x0 + distance.shape[0], y0:y0 + distance.shape[1]]
+    for other in candidates:
+        separation = math.hypot(source["x"] - other["x"], source["y"] - other["y"])
+        if 0 < separation < 2 * radius:
+            ours &= distance <= np.hypot(xx - other["x"], yy - other["y"])
+    extent = 0.0
+    noise = source["noise"]
+    for signal in (source["residual"], source["negative"]):
+        allowed = ours & (signal >= 3 * noise)
+        seeds = zip(*np.nonzero(allowed & (signal >= 5 * noise)))
+        for pixels in connected_regions(allowed, seeds):
+            if pixels[0].size >= beam_area:
+                extent = max(extent, float(distance[pixels].max()))
+    return extent
+
+
+def neighbour_clearance(source, candidates, beam, search):
+    """Largest disc ending before another bright peak or its CLEAN emission."""
+
+    import numpy as np
+
+    x, y = source["x"], source["y"]
+    limit = math.inf
+    for other in candidates:
+        if other is source:
+            continue
+        separation = math.hypot(x - other["x"], y - other["y"])
+        limit = min(limit, math.floor(separation - beam))
+        if separation < 2 * search:
+            px, py = other["emission_pixels"]
+            ours = np.hypot(px - x, py - y)
+            owns = np.hypot(px - other["x"], py - other["y"]) <= ours
+            if owns.any():
+                # The extraction disc includes its boundary pixels.
+                limit = min(limit, math.ceil(float(ours[owns].min())) - 1)
+    return limit
+
+
+def choose_adaptive_sources(plane, residual, beamsize, cell, above_mjy,
+                            keep_arcmin, most, fallback_radius):
+    """Size circular apertures from CLEAN emission and signed residuals."""
+
+    import numpy as np
+
+    if int(most) <= 0:
+        return []
+    radii = [int(math.ceil(60 * arcmin / cell)) for arcmin in EXTRACTION_ARCMIN]
+    search = radii[-1]
+    major, minor = (axis / cell for axis in beamsize)
+    beam_area = math.ceil(math.pi * major * minor / (4 * math.log(2)))
+    keep = keep_arcmin * 60 / cell
+    bright = np.where(plane >= above_mjy / 1000.0, plane, -np.inf)
+    peaks = IMAGER.brightest_sources(
+        bright, 6 * int(most) + 12, separation=max(1, math.ceil(2 * major)))
+
+    candidates = []
+    for x, y in peaks:
+        if any(
+            0 <= x - other["x0"] < other["footprint"].shape[0]
+            and 0 <= y - other["y0"] < other["footprint"].shape[1]
+            and other["footprint"][x - other["x0"], y - other["y0"]]
+            for other in candidates
+        ):
+            continue
+        candidates.append(source_neighbourhood(plane, residual, x, y, search, cell))
+
+    chosen = []
+    nx, ny = plane.shape
+    for item in candidates:
+        x, y = item["x"], item["y"]
+        offset = math.hypot(x - nx // 2, y - ny // 2)
+        centre_limit = math.ceil(offset - keep) - 1
+        if centre_limit < 1:
+            continue
+        neighbour_limit = neighbour_clearance(item, candidates, major, search)
+        peak = float(plane[x, y]) * 1000
+        limits = []
+        artefact = artefact_extent(item, candidates, search, beam_area)
+        if item["noise"]:
+            needed = max(item["extent"], artefact) + major
+            preferred = next((radius for radius in radii if radius >= needed), search)
+            if needed > search:
+                limits.append("measurement radius")
+        else:
+            # An empty or flat residual provides no local noise measure.
+            preferred = disc_radius(peak, offset, fallback_radius, keep)
+        radius = min(preferred, centre_limit, neighbour_limit)
+        if radius < 1:
+            continue
+        if centre_limit < preferred:
+            limits.append("protected field centre")
+        if neighbour_limit < preferred:
+            limits.append("separate bright peak")
+        chosen.append({
+            "x": x, "y": y, "cores": round(peak / 8.0, 2),
+            "bins": 30 if peak >= 40.0 else 60 if peak >= 20.0 else 0,
+            "peak_mJy": round(peak, 2),
+            "offset_arcmin": round(offset * cell / 60.0, 1),
+            "radius": radius,
+            "radius_selection": {
+                "method": "adaptive" if item["noise"] else "brightness fallback",
+                "source_extent_arcsec": round(item["extent"] * cell, 1),
+                "artefact_extent_arcsec": round(artefact * cell, 1),
+                "local_rms_uJy_beam": round(item["noise"] * 1e6, 2) if item["noise"] else None,
+                "preferred_radius_arcsec": round(preferred * cell, 1),
+                "radius_arcsec": round(radius * cell, 1),
+                "limits": limits,
+            },
+        })
+        if len(chosen) >= int(most):
+            break
+    return chosen
+
+
+def automatic_sources(args, legacy=False):
+    """Read the aligned pre-peel products and select the apertures."""
+
+    image = Path(args.auto_sources)
+    if not image.is_file():
+        raise SystemExit(f"No image at {image}.")
+    residual = Path(str(args.models) + "-MFS-residual.fits")
+    values = (args.cell, args.peel_above, args.keep_radius, args.most, args.radius)
+    if not legacy and residual.is_file():
+        apparent, header = IMAGER.fits_plane(image, with_header=True)
+        try:
+            errors, cards = IMAGER.fits_plane(residual, with_header=True)
+            beamsize = tuple(3600 * float(header[key]) for key in ("BMAJ", "BMIN"))
+            grid = ("CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2", "CRPIX1", "CRPIX2",
+                    "CDELT1", "CDELT2", "PC1_1", "PC1_2", "PC2_1", "PC2_2",
+                    "CD1_1", "CD1_2", "CD2_1", "CD2_2", "CRVAL3", "CDELT3")
+            if errors.shape != apparent.shape or any(header.get(key) != cards.get(key) for key in grid):
+                raise ValueError("the residual and field image grids differ")
+            if any(not math.isfinite(axis) or axis <= 0 for axis in beamsize):
+                raise ValueError("the restoring beam is missing or invalid")
+            if any(not math.isclose(abs(float(header[key])) * 3600, args.cell, rel_tol=1e-5)
+                   for key in ("CDELT1", "CDELT2")):
+                raise ValueError("the FITS pixel size differs from --cell")
+        except (OSError, KeyError, ValueError) as failure:
+            print(f"Using brightness-based peel radii: {failure}.", flush=True)
+            return choose_sources(apparent, *values)
+        print(f"Measuring peel regions from {residual}.", flush=True)
+        return choose_adaptive_sources(apparent, errors, beamsize, *values)
+    reason = "resuming the saved brightness-based sequence" if legacy else f"no residual at {residual}"
+    print(f"Using brightness-based peel radii: {reason}.", flush=True)
+    return choose_sources(IMAGER.fits_plane(image), *values)
+
+
 def read_json(path):
     try:
         with open(path) as handle:
             return json.load(handle)
     except (OSError, ValueError):
         return None
+
+
+def plan_sources(args, report, already):
+    """Freeze the geometry of a peel sequence across interruptions."""
+
+    manual = [
+        {"x": int(x), "y": int(y), "cores": float(cores), "bins": int(bins)}
+        for x, y, cores, bins in args.source or []
+    ]
+    if args.auto_sources and manual:
+        raise SystemExit("Give --source or --auto-sources, not both.")
+    if not args.auto_sources and not manual:
+        raise SystemExit("Give --source or --auto-sources.")
+
+    settings = {
+        "target": args.target, "models": str(args.models), "cell": args.cell,
+        "radius": args.radius, "already_out": already,
+        "auto_sources": str(args.auto_sources) if args.auto_sources else None,
+        "manual": manual,
+    }
+    if args.auto_sources:
+        settings.update(peel_above=args.peel_above, keep_radius=args.keep_radius,
+                        most=args.most)
+    previous = report.get("radius_plan")
+    if previous is not None:
+        if previous["settings"] != settings:
+            raise SystemExit("The saved peel plan has different settings. Give --workdir another folder.")
+        return previous
+
+    started = report.get("sources") or {}
+    if args.auto_sources:
+        # Older completed runs already carry all of their chosen radii.
+        # Older interrupted runs were sized by brightness and resume that way.
+        sources = (report["chosen"] if "chosen" in report
+                   else automatic_sources(args, legacy=bool(started)))
+    else:
+        sources = manual
+    names = {f"source{len(already) + i}": source
+             for i, source in enumerate(sources, start=1)}
+    for name, saved in started.items():
+        source = names.get(name)
+        point = Path(args.workdir) / name
+        extraction = read_json(point / "peel.json") or read_json(point / "extract.json") or {}
+        saved_radius = saved.get("radius") or extraction.get("radius_pixels")
+        if (source is None
+                or any(source[key] != saved.get(key) for key in ("x", "y", "cores", "bins"))
+                or (saved_radius is not None and radius_of(args, source) != saved_radius)):
+            raise SystemExit(f"The aperture for {name} differs from the saved run. "
+                             "Give --workdir another folder.")
+    return {"settings": settings, "sources": sources}
+
+
+def print_selection(args, sources):
+    print(
+        f"{len(sources)} sources of at least {args.peel_above:g} "
+        f"mJy/beam more than {args.keep_radius:g} arcmin from the "
+        "centre: " + (", ".join(
+            f"{source['peak_mJy']:g} mJy at {source['x']}, {source['y']} "
+            f"({source['offset_arcmin']:g} arcmin, a disc of "
+            f"{radius_of(args, source)} pixels)" for source in sources
+        ) or "none") + ".",
+        flush=True,
+    )
+    for source in sources:
+        detail = source.get("radius_selection")
+        if detail:
+            limits = ", ".join(detail["limits"])
+            print(
+                f"  {source['peak_mJy']:g} mJy/beam, "
+                f"{detail['radius_arcsec']:g} arcsec disc "
+                f"({detail['method']}, emission {detail['source_extent_arcsec']:g}, "
+                f"artefacts {detail['artefact_extent_arcsec']:g} arcsec"
+                + (f", limited by {limits}" if limits else "") + ").",
+                flush=True,
+            )
 
 
 def source_findings(args, name):
@@ -311,58 +629,12 @@ def run(args):
             f"{workdir} is inside the pipeline's products ({args.outdir}). "
             "Give --workdir a folder of its own."
         )
-    sources = [
-        {"x": int(x), "y": int(y), "cores": float(cores), "bins": int(bins)}
-        for x, y, cores, bins in args.source or []
-    ]
-    if args.auto_sources:
-        if sources:
-            raise SystemExit("Give --source or --auto-sources, not both.")
-        image = Path(args.auto_sources)
-        if not image.is_file():
-            raise SystemExit(f"No image at {image}.")
-        sources = choose_sources(
-            IMAGER.fits_plane(image), args.cell, args.peel_above,
-            args.keep_radius, args.most, args.radius,
-        )
-        print(
-            f"{len(sources)} sources of at least {args.peel_above:g} "
-            f"mJy/beam more than {args.keep_radius:g} arcmin from the "
-            "centre: " + (", ".join(
-                f"{source['peak_mJy']:g} mJy at {source['x']}, {source['y']} "
-                f"({source['offset_arcmin']:g} arcmin, a disc of "
-                f"{radius_of(args, source)} pixels)" for source in sources
-            ) or "none") + ".",
-            flush=True,
-        )
-    elif not sources:
-        raise SystemExit("Give --source or --auto-sources.")
     already = [
         {"x": int(x), "y": int(y)} for x, y in args.already_out or []
     ]
-    # Numbered on from the sources that were taken out before this run.
-    names = [
-        f"source{len(already) + index}"
-        for index in range(1, len(sources) + 1)
-    ]
-
-    if args.dry_run:
-        current, gone = source_ms, list(already)
-        for name, source in zip(names, sources):
-            for command in (
-                extract_command(args, current, name, source, gone),
-                recipe_command(args, name, source),
-                peel_command(args, name, source, gone),
-            ):
-                print(shlex.join(command))
-            gone = gone + [source]
-            current = workdir / name / f"{name}_peeled.ms"
-        if not args.no_image:
-            print(shlex.join(image_command(args, current)))
-        return None
-
-    workdir.mkdir(parents=True, exist_ok=True)
-    with IMAGER.claimed(workdir):
+    if not args.dry_run:
+        workdir.mkdir(parents=True, exist_ok=True)
+    with (contextlib.nullcontext() if args.dry_run else IMAGER.claimed(workdir)):
         report_path = workdir / REPORT_NAME
         report = read_json(report_path) or {
             "input": str(source_ms), "sources": {},
@@ -372,7 +644,29 @@ def run(args):
                 f"{workdir} holds a run on {report.get('input')}, not "
                 f"{source_ms}. Give --workdir another folder."
             )
+        plan = plan_sources(args, report, already)
+        sources = plan["sources"]
+        if args.auto_sources:
+            print_selection(args, sources)
+        names = [f"source{len(already) + i}" for i in range(1, len(sources) + 1)]
+
+        if args.dry_run:
+            current, gone = source_ms, list(already)
+            for name, source in zip(names, sources):
+                for command in (
+                    extract_command(args, current, name, source, gone),
+                    recipe_command(args, name, source),
+                    peel_command(args, name, source, gone),
+                ):
+                    print(shlex.join(command))
+                gone = gone + [source]
+                current = workdir / name / f"{name}_peeled.ms"
+            if not args.no_image:
+                print(shlex.join(image_command(args, current)))
+            return None
+
         (workdir / "logs").mkdir(exist_ok=True)
+        report["radius_plan"] = plan
 
         def save():
             report["updated"] = now()
@@ -380,6 +674,8 @@ def run(args):
             with open(scratch, "w") as handle:
                 json.dump(report, handle, indent=2)
             scratch.replace(report_path)
+
+        save()
 
         def step(name, what, command):
             print(f"\n=== {name}: {what} ({now()}) ===", flush=True)
@@ -492,7 +788,8 @@ def main(argv=None):
     parser.add_argument("--outdir", default="uGMRT_Products",
                         help="the pipeline's products, which are not touched")
     parser.add_argument("--radius", type=int, default=90,
-                        help="pixels about each source (default 90)")
+                        help="pixels for manual sources, or the base radius "
+                        "if adaptive sizing has no usable residual (default 90)")
     parser.add_argument("--imsize", type=int, default=1024,
                         help="pixels of the image about one source")
     parser.add_argument("--field-imsize", type=int, default=5120,
@@ -527,7 +824,10 @@ def main(argv=None):
                         "selfcal_recipe.py's, which are uGMRT antennas)")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the steps and stop")
-    run(parser.parse_args(argv))
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.cell) or args.cell <= 0 or args.radius <= 0:
+        parser.error("--cell and --radius must be positive")
+    run(args)
     return 0
 
 

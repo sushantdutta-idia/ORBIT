@@ -7185,6 +7185,869 @@ applied. 12 tests (`test_band_coverage.py`, `test_run_targets.py`); 1365
 pass. Bands 2 and 3, UHF and S still need a first real run, which
 `SCIENCE_VALIDATION.md` counts as their validation.
 
+### 168. Peeling refused a sub-band without data
+
+The MeerKAT J2344 chain's field stage finished at 22:35 SAST on
+2026-11-12. Its final image was 9.28 uJy/beam at robust 0, 7.81 in its
+quietest tenth. Peeling chose the two sources predicted: J2341-3506 at
+873 mJy, 34.6' out with a disc of 270 pixels, and the 39.9 mJy source at
+34.7'. The first extraction then stopped at 22:38 SAST. Its log read
+"the source's model holds nan mJy on average", and WSClean's predict
+exited with status 255: "The input image contains non-finite values --
+can't predict from an image with non-finite values", reading
+rest-0005-model.fits. Twelve sub-bands over channels 53-973 put the
+sixth wholly inside the 1163-1299 MHz mask, and WSClean writes the model
+of a sub-band without data as NaN. `experiment_extract_source.py` copied
+those NaN into the rest-of-the-field models, and would also have handed
+WSClean the source's own models unchanged. No uGMRT run met this, since
+none of its sub-bands is ever wholly masked.
+
+A sub-band without data has no sky to predict, so its pixels now become
+zero. `split_models` writes finite rest models, marks the empty sub-band,
+and gives the source's mean flux over the sub-bands with data. The peel
+predicts the source from finite copies of its recipe's models, which it
+removes afterwards. The tests' stand-in WSClean now refuses a non-finite
+model as WSClean does, and 4 tests check the empty sub-band in both
+paths (`test_experiment_extract_source.py`). Passing the NaN through
+fails three of them. 1376 pass. The chain resumes at the peel: the
+scans and field stages are kept.
+
+### 169. A target calibrated elsewhere can enter the per-target chain
+
+The per-target chain took its targets only from the products of ORBIT's
+own calibration. COSMOSB401_14043 (uGMRT Band 4, 2022-10-21) came
+calibrated by the IDIA pipeline instead, as a multi-MS of 80 sub-MSs
+(about 500 GB):
+- ten scans of COSMOSB401, nine of them 38 minutes, in eight spectral
+  windows of 32 MHz from 560 to 816 MHz;
+- 655 or 656 channels of 48.8 kHz in each window, in RR, RL, LR and LL;
+- 27 of the 32 antennas, at 5.37 s.
+
+Its antennas are named 1 to 32, with C00, E02 and so on only in STATION
+("C00:01"), so the recipe's reference antennas (C00, W03, ...) named
+none of them.
+
+`import_calibrated.py` makes a products folder of such a target. In
+CASA it:
+- keeps the target's parallel hands;
+- joins the windows into one and averages channels to the band's
+  `target_max_channel_width_khz` (390.6 kHz for Band 4);
+- names the antennas by their stations where they are numbered;
+- runs statwt over 1.5625 MHz and 120 s, as the calibration does for
+  uGMRT targets.
+
+It then writes `split_targets.json`, an inspection report and a
+guaranteed-range record, each marked `made_by`, which `run_targets.py`
+reads unchanged. The input is only read. The MS is written under a
+`.partial` name until it is checked.
+
+CASA's mstransform joins only windows with equal channel counts; with
+655 and 656 it stops ("only supported when the number of channels is
+the same"). So each window keeps its first 655. On a simulated copy
+(casatools 6.7.0, eight windows as above, as a multi-MS):
+- CASA made 5243 channels: three were filled from their neighbours where
+  a 656-channel window had given up its last one;
+- with DATA set to each channel's frequency, every channel joined or
+  averaged matched its label exactly;
+- averaging by 8 gave 655 channels of 390.625 kHz from 560.171 to
+  815.640 MHz;
+- an antenna given twice the noise got a quarter of the weight from
+  statwt.
+
+31 tests check the join plan, the averaging, the renaming, the hands and
+the records as `run_targets.py`, `experiment_wsclean_image.py` and
+`resolve_telescope` read them (`test_import_calibrated.py`). 1407 pass.
+
+### 170. The chain counts the sources in its final images with PyBDSF
+
+ORBIT's PyBDSF stage, `source_detection.py`, ran only from the main
+pipeline, on the image its imaging report named. The per-target chain
+gave no catalogue and no count. `find_sources.py` runs it on each final
+image of a target that `run_targets.py` made: the robust-0 image and each
+`--extra-robust` or `--extra-taper` one. It takes the image corrected for
+the primary beam (the plain image where a band has no beam model). It
+uses `config.py`'s settings: peaks 5 times the local noise, islands down
+to 4 times, adaptive noise boxes and wavelets. It counts the rows of the
+FITS source catalogue and gathers the counts in
+`<workdir>/<target>/sources/sources_report.json`.
+
+PyBDSF runs in the first Python that imports it, tried in this order:
+`--source-finder`, the chain's own Python, the oxkat container's, the KERN
+suite container's. `run_targets.py` makes this its last stage, by default;
+`--no-find-sources` leaves it out. A failed search leaves the target's
+images as they are: it is recorded as such, and the summary says the
+count is missing. A target finished before this change is searched when
+the same command is given again; nothing else is redone.
+
+Two faults in `source_detection.py` would have met this on ilifu:
+- `count_catalog_rows` skipped every comment line, but PyBDSF writes its
+  column names on one ("# Source_id, Isl_id, ..."), so the count of a
+  real catalogue came out as None. It now reads such a header.
+- `config.py` was required at import, so a container whose Python cannot
+  read it stopped the search before it began. The defaults now stand in.
+
+20 tests check, with a stand-in PyBDSF Python:
+- the images, the labels and the probing for a finder;
+- the command;
+- counting FITS tables after an image unit, and PyBDSF's CSV header;
+- a full search and its report.
+
+6 more in `test_run_targets.py` check the stage: last, once, after a
+finished run, a failure that keeps the images, `--source-finder`, and the
+dry run. 1433 pass. PyBDSF itself is not installed here, so the first
+real search is on ilifu.
+
+### 171. The peeled sources are put back into the final images
+
+COSMOSB401's chain peeled four sources, at 23.0', 18.9', 30.7' and 8.5'.
+Its final images, made from the peeled data, held none of them. Two lie
+inside the corrected area of 22.6', so PyBDSF's count (1622 at robust 0,
+1258 at robust -0.4; PyBDSF 1.13.0 from the oxkat container, the first
+real search) missed them.
+
+`restore_peeled.py` puts each source back as it was taken out:
+- the model is its peel recipe's own `-MFS-model.fits`, the one it was
+  subtracted with, after calibration towards it;
+- each model pixel is placed by its sky position: SIN to sky, then sky to
+  the final grid, shared between the four nearest pixels;
+- the model is convolved with the final image's restoring beam and added,
+  as WSClean restores, and divided by the same `-MFS-pb.fits` for the
+  corrected image.
+
+Its outputs sit beside the chain's images, which are left as they are:
+`-MFS-image-restored.fits`, `-MFS-image-restored.pbcor.fits`, and a
+record of each source's flux as seen, its primary beam and its corrected
+flux. `find_sources.py` searches a restored image where one exists.
+`run_targets.py` makes this a stage after the extra images when sources
+were peeled; `--no-restore` leaves it out. A failure leaves the images
+as made and is recorded.
+
+15 tests check:
+- the projection both ways, with east to the left and north up;
+- the beam's orientation at BPA 0 and 90;
+- flux kept between pixels;
+- a 10 mJy source restored at its pixel, 10 mJy/beam, 20 corrected at a
+  beam of 0.5;
+- a source off the image, and a missing model;
+- the chain's two final images.
+
+4 more in `test_run_targets.py` check the stage. 1451 pass.
+
+First run on ilifu (14 Nov, 16:00 SAST): the counts rose from 1622 to
+1647 at robust 0 and from 1258 to 1315 at robust -0.4, far more than the
+two sources put back inside the corrected area. Around source 2, 17
+catalogue entries lay within 1', where about 3 would be expected, and 15
+of them sat on compact components the restore had put back. The peel
+recipe's clean, down to the noise inside its mask, had also modelled the
+artefacts beside the source, as small components of either sign: 4544 of
+them around source 2, adding up to +3.4 and -2.4 mJy. Restored at the
+clean beam, they became compact "sources".
+
+The restore now takes only the source's own emission. That is the
+islands of the recipe's image above 5 times its noise (from its
+residual) that reach a tenth of the source's peak, within the peel disc,
+grown by a beam. What it leaves out is recorded with its flux.
+
+On the four recipes it keeps:
+- 101.9 mJy of source 1, leaving out +9.2/-5.8 mJy in 12702 components;
+- 45.8 of 46.7 mJy of source 2;
+- 10.5 of 11.7 mJy of source 3;
+- 22.4 of 23.4 mJy of source 4.
+
+A test puts back a double source and leaves out three artefact
+components of either sign beside it. 1452 pass.
+
+### 172. Polarisation, from the calibrators to each source's Faraday depth
+
+Until now ORBIT calibrated and imaged Stokes I only: the cross hands, where
+the data held them, were carried through uncalibrated. They are now used,
+for uGMRT (circular feeds, RR RL LR LL) and MeerKAT (linear, XX XY YX YY).
+
+**Calibration** (`polcal.py`, run by `calibration.py` after the second
+round and before the targets are split; core in `polarisation.py`, which
+needs no CASA):
+- The plan is read from the fields:
+  - the angle calibrator is 3C286, else 3C138 (marked as variable);
+  - the leakage calibrator is an unpolarised one (3C147, 3C84,
+    J1939-6342, J0408-6545), solved with `Df`;
+  - without one, it is the calibrator seen over the most parallactic
+    angle, at least 60 degrees, solved with `Df+QU`;
+  - a target is never a calibrator.
+- The angle calibrator gets a full-Stokes `setjy` model: Perley & Butler
+  (2013) fraction and angle over the band, as polynomials about its
+  centre, and their 2017 flux density with its curvature. Below 1.02 GHz
+  the fraction is extrapolated and marked so; the angle, 33 degrees for
+  3C286, is not.
+- An angle calibrator that is not one of the parallel-hand calibrators
+  (MeerKAT's usual extra 3C286 scan) first gets gains of its own against
+  that model, with the parallactic angle.
+- The solves, each on the parallel-hand tables and earlier polarisation
+  tables:
+  1. cross-hand delay (`KCROSS`, reference antenna strict);
+  2. leakage per antenna and channel;
+  3. cross-hand phase per channel (`Xf`).
+- Failed channels are filled from the same antenna's neighbours; an
+  antenna with none good gets no leakage and no phase change. Otherwise
+  `calflagstrict` would flag its Stokes I data too.
+- Everything is applied again to every field, with the parallactic angle.
+- The check, per sub-band of the corrected data: the angle calibrator's
+  angle against its model everywhere, and its fraction where the
+  published table holds; the unpolarised calibrator's fraction left over.
+- Cautions in the report:
+  - linear feeds with a polarised bandpass calibrator (its Q enters the
+    XX and YY bandpasses);
+  - uGMRT above 1 GHz, whose feeds may be linear though labelled R and L.
+- Everything is recorded in `calibration/polarisation_report.json`,
+  checkpoint `polarisation`. Every reset of the calibration resets it. A
+  run whose targets were split before this stage existed is not
+  corrected again under them.
+- A failed solve leaves the corrected data as the parallel-hand
+  calibration made them. With `polarisation_enabled: auto` the
+  calibration goes on for Stokes I and the report says why; with `on` it
+  stops.
+- A failure while the tables are applied always stops it.
+- A `Df+QU` calibrator without fluxscale's flux density stops the solves.
+  Its 1 Jy default model would scale the leakage.
+
+**Self-calibration**: solved hand by hand, each hand's phase is referred
+to the reference antenna's same hand. Whatever lies between that antenna's
+two hands enters every cross-hand correlation, and changes with each
+change of reference antenna ("flex"). With cross hands present,
+`experiment_phase_offsets.py --keep-cross-hand-phase` gives both hands of
+an antenna one phase (their circular mean, each keeping its amplitude) and
+one delay (the mean of those believed), in the gain, delay and per-channel
+rounds. A hand without a solution takes the other's phase, or is flagged
+with it where unsolved channels are flagged. `selfcal_recipe.py` passes the
+option on. `run_targets.py` sets it from the products' record of the
+correlations; `--no-polarisation` switches it off.
+
+**Imaging** (`polarisation_image.py`, the chain's last stage):
+- Q and U are made in 24 sub-bands over 3072 pixels, cleaned on the
+  polarised intensity summed over sub-bands and parameters, with no model
+  written.
+- Each sub-band is corrected by the beam at its own frequency (NCRA
+  polynomial or katbeam), and its noise measured.
+- The P and angle maps are made from the joined images.
+- Each PyBDSF source of the robust-0 image gets RM synthesis
+  (Brentjens & de Bruyn 2005) at its peak pixel. The catalogue gives:
+  - Faraday depth;
+  - polarised flux, debiased;
+  - fraction of the Stokes I peak;
+  - angle at zero wavelength, whose error includes the depth's error
+    times the weighted mean lambda^2;
+  - S/N; detections are at 8 sigma or more.
+- A detection within half an RMSF of zero depth and below 1% is marked as
+  possible leakage.
+
+`import_calibrated.py --correlations all` keeps the cross hands of data
+calibrated elsewhere; that calibration must have covered them.
+
+Not corrected:
+- the ionosphere's Faraday rotation;
+- leakage away from the pointing centre;
+- the peeled sources' own polarisation, which stays in Q and U.
+
+105 new tests:
+- `test_polarisation.py` (33): feeds, catalogue names, models against the
+  tables, parallactic coverage, plans, Stokes from correlations, RM
+  synthesis recovering depth and angle, and noise;
+- `test_polcal.py` (31): the solve order and tables for uGMRT and for
+  MeerKAT with an extra 3C286, skips, failures in each phase, `Df+QU`
+  with and without fluxscale's model, table repair, the checks, and the
+  stage's checkpoint;
+- `test_polarisation_image.py` (16): the WSClean command, geometry,
+  PyBDSF CSV, and a synthetic field whose source is found at its depth
+  and its beam-corrected flux;
+- 25 more in the existing test files: the import, the solves with one
+  phase for both hands, the recipe, and the chain's stage.
+
+1567 pass. Not yet run on data: the first runs are the validation.
+
+### 173. The ionosphere's Faraday rotation is taken out of the polarisation
+
+Finding 172 left the ionosphere's Faraday rotation uncorrected. Its RM_ion
+is 0.1-5 rad/m², positive in the north and negative in the south, and it
+changes through the night. At 1 rad/m² it turns angles by:
+- 80-330 degrees in uGMRT Band 2;
+- 21-82 in Band 3;
+- 5-17 in Band 4 and MeerKAT UHF;
+- 2-6 at L-band.
+
+`ionosphere.py` (numpy only; its `report` and `rotate` commands run in
+CASA) computes RM_ion as RMextract and ALBUS do:
+- **Line of sight:** from the array's centre to every field, every 2
+  minutes of its scans, through a thin shell 450 km up.
+- **TEC:** from CODE's final global IONEX maps (verified on 2024-02-24's
+  file: 25 hourly maps, 2.5 x 5 degrees, 0.1 TECU, with RMS maps).
+  - Files are named `CODGddd0.yyI.Z` before GPS week 2238 and
+    `COD0OPSFIN_yyyyddd0000_01D_01H_GIM.INX.gz` since.
+  - Interpolation is bilinear in space and, between maps, each map turned
+    with the Sun (IONEX equation 3), then scaled by the slant factor.
+- **Field:** IGRF-14, from NOAA's coefficient file in its published
+  layout, with Schmidt semi-normalised Legendre functions. Where the file
+  cannot be had, IGRF-14's dipole terms are used and the record says so.
+- **RM:** RM = e³/(8π²ε₀m²c³) × STEC × B∥ (2.631e-13 SI), positive with
+  the field towards the observer.
+- On a dipole Earth with 20 TECU at the zenith this gives +1.9 rad/m² at
+  45°N, −1.3 at MeerKAT, and +0.5 at the GMRT (rising to +1.1 looking
+  south).
+
+The maps and coefficients are cached (`~/.cache/orbit/ionosphere`). They
+are downloaded where allowed, and `ionosphere.py fetch --date` fills the
+cache from a node with internet.
+
+**Calibration** (`polcal.py`, `polarisation_ionosphere` auto/on/off):
+- Every field's timeline goes to `calibration/ionosphere_report.json`.
+- The angle calibrator's mean RM_ion goes into its `setjy` model. The angle
+  polynomial is refitted with the rotation, its degree raised until it
+  holds to 0.1 degree; it is within 0.06 degree for Bands 3 and 4, UHF and
+  L.
+- The solutions then refer to the sky above the ionosphere, for both feed
+  types. Without it:
+  - circular feeds take the calibrator's rotation out with the cross-hand
+    phase;
+  - linear feeds cannot: a rotation is no XY phase, so a real-valued
+    misfit is left.
+- Without maps (auto) the stage goes on as before and says so; `on` stops.
+
+**Per-target chain** (`polarisation_image.py`, `--ionosphere`):
+- Each target's RM is taken in its kept scans, less what its calibration
+  took out (nothing after the above; the angle calibrator's RM for data
+  calibrated elsewhere with circular feeds).
+- Modes:
+  - `images` turns each sub-band's Q + iU back by the mean RM times its
+    λ²;
+  - `visibilities` turns a copy of the data back row by row (CASA, deleted
+    once imaged);
+  - `auto` chooses `visibilities` when a single turn would leave more than
+    2% of the polarised flux smeared at the lowest frequency.
+- The joined P and angle maps are now made from the turned sub-bands,
+  each by its WSClean weight.
+- The catalogue gains `ionospheric_rm_removed_rad_m2`.
+- `run_targets.py` passes the products' record and the kept scans
+  (`--ionosphere-correction`, `--keep-rotated`).
+- `import_calibrated.py --correlations all` writes the record from the
+  input and from `--angle-calibrator-ms`.
+
+Also: the chain no longer images Q and U from pipeline products whose
+calibration stage did not calibrate the cross hands. That covers a
+calibration that was skipped or failed, or one made before finding 172. Q
+and U from those would be uncalibrated and still in the feeds' frame.
+Imported products are taken as calibrated where they came from.
+
+COSMOSB401's IDIA products were checked on ilifu (18 Nov), from the
+target's HISTORY and the caltables:
+- `Kcross` and `Xf` were solved on 3C286 (field 3), and `Df` on 3C147
+  (field 0);
+- they were applied with `parang = True`;
+- four self-calibration rounds followed;
+- the product is the corrected data.
+
+The cross hands are therefore calibrated, and that calibration took
+3C286's rotation out.
+
+63 new tests:
+- `test_ionosphere.py` (38):
+  - Legendre closed forms and derivatives;
+  - the field against the gradient of its potential, the dipole, epochs
+    and secular variation;
+  - NOAA's layout, IONEX parsing with a real header and map row, and
+    interpolation turned with the Sun;
+  - CODE's names, the cache, fetches and `.Z` files;
+  - the geometry, RM sign and size, timelines, corrections, and turning
+    visibilities (circular and linear) and images;
+  - the MS readers, the turned copy, and the commands;
+- 25 more in the polarisation, calibration, Q/U-stage, chain and import
+  tests.
+
+1630 pass. Not yet run on data: the first runs are the validation.
+
+### 174. Averaging at ingest, and Band 3 recorded past 500 MHz
+
+The data: COSMOS-200hr, 39_077, 2021-04-03.
+- GWB, 16,384 channels of 12.2 kHz, about 315-515 MHz, LO 515 MHz.
+- RR and LL, 2.01 s integrations, 28 antennas.
+- The LTA file `39_077_03apr2021_2s_gwb.lta` is 713 GB: about 0.9 TB of
+  visibilities, and several TB through flagging and calibration at full
+  resolution.
+
+Two things stood in the way.
+
+1. **Nothing averaged before calibration.** `fits_ingest.py` (interface 2)
+   now averages straight after the import:
+   - settings: `ingest_chanbin` / `--ingest-chanbin`, and
+     `ingest_timebin` / `--ingest-timebin`;
+   - exact zeros are flagged first (`ingest_clip_zeros`). GWB packet losses
+     leave zeros, and a zero integration in a 4-integration bin would take
+     25% off that bin;
+   - the clip's `ntime` is planned by the flagging stage's memory planner,
+     falling back to 60 s. A whole 2 s scan of 16,384 channels is near
+     100 GB;
+   - averaging is one `mstransform` pass with `keepflags`;
+   - the full-resolution import is removed once the averaged MS validates,
+     and the FITS structure check is made against it before then;
+   - the report records the rows and channels before and after, and the
+     reuse check includes the averaging;
+   - `pipeline.py` passes the options to the ingest stage and the SLURM job
+     file, keeps them in the resume comparison (they are science), and
+     requires `fits_ingest.py` interface 2 when they are set.
+2. **Band 3 ended at 500 MHz, so band detection refused 315-515 MHz.** It
+   requires one profile to hold the whole observed range, and inspection
+   would have stopped after hours of conversion.
+   - B3's digitised range now reaches 550 MHz, the Band 4 boundary.
+   - Its science and guaranteed range is 250-500 MHz, so flagging masks
+     500-515 MHz before calibration, as Band 4 does above 850 MHz. The beam
+     polynomial holds over 250-500 MHz.
+
+12 new tests (averaging order, reuse, failure, the clip's chunk, the
+pipeline's command and job file, interface versions, B3 detection). 1642
+pass.
+
+Correction from the run (job 14651490, 2026-11-19): the LTA's records are
+2.684 s apart, not 2.01 s; the obslog's 2.0132 s belongs to its GSB section.
+An 8 s bin therefore holds three records (8.05 s): 2,382,060 rows became
+795,180 = 1,828 bins x 435 baselines, the short bins only at scan ends.
+
+### 175. Band 3's guaranteed range was not on flagging's list
+
+Finding 174 gave the B3 profile a guaranteed range of 250-500 MHz, but
+`flag_outside_guaranteed_science_range` masks only for the band pairs it
+names (uGMRT B4, MeerKAT UHF and L) and refuses any other. Job 14651490
+stopped there, 6 min into flagging (2026-11-19 22:38 SAST): "Guaranteed-range
+masking was requested for an unvalidated telescope/band pair: ugmrt/B3."
+
+- The list is now the module constant `GUARANTEED_RANGE_BANDS`, with uGMRT
+  B3 on it.
+- A test requires the list and the profiles holding a guaranteed range to be
+  the same set, so the two cannot drift apart again in either direction.
+- On 39_077 the mask is channels 0-153 (500.01-514.95 MHz). The GWB lower
+  sideband runs from 514.95 MHz down, so channel 0 is the top of the band;
+  the mask is built from the recorded channel frequencies, not their order.
+  The 5% roll-off edges then take channels 0-101 and 1946-2047, leaving
+  325-500 MHz.
+
+### 176. A completed ingest is not hashed again while its input is untouched
+
+`validate_stage_completion("ingest")` read the whole input again to compare
+its SHA-256 with the report's. For the 713 GB LTA of 39_077 that took 90 min
+straight after the ingest (2026-11-19, 21:02-22:32 SAST, with nothing in the
+log), and would again before every resume and every `--resume-status`.
+
+`fits_ingest.py` hashes the input afresh at the start of each attempt. The
+file system sets a file's status-change time (ctime) on every write,
+truncation, rename and metadata change, and no program can set it. So when
+the input's ctime is older than the start of the attempt that wrote the
+report, the bytes that attempt hashed are the bytes there now, and reading
+them again proves nothing. `ingest_hash_still_describes_input` accepts the
+report's hash only then:
+
+- the stage state records the attempt's `started_utc`;
+- the report was written after it, so it is that attempt's (a failed later
+  attempt leaves an older report);
+- the ctime is more than `INGEST_HASH_CTIME_MARGIN_S` (600 s, for clock
+  offsets between storage and node) before it.
+
+Anything else reads the input again, as before. A change that keeps the size
+and puts the modification time back still moves the ctime, and is still
+caught. The validation reason says when the recorded hash was used. On
+39_077 the LTA's ctime is 2026-11-19 08:39 UTC and the attempt began at
+10:14 UTC, so the resume after finding 175 starts without the 90 min.
+
+`write_sbatch_from_config` also falls back when `config.py` predates the
+`python` option, so `pipeline.py` can be uploaded on its own.
+
+7 new tests (B3's mask on the real channel order, list and profiles agree,
+an unlisted band still refused; the hash reused, a change caught, three cases
+read again; an older `config.py`). 1655 pass.
+
+### 177. Dead antennas at the pre-bandpass solve: "nearly none" as at the bandpass
+
+The resumed 39_077 run (job 14653320, compute-105) stopped 7 min into
+calibration (2026-11-20 07:54 SAST) at the pre-bandpass phase solve on 3C147:
+"ANTENNA1=3: group has no usable solution". C03 and E02 were not working (the
+obslog says so); interference flagging left them at about 20% like every
+other antenna, because noise looks like nothing. C03 kept none of its 106
+solutions and E02 kept 7 (6.6%) by chance, so E02 failed the per-antenna
+check (more than 80% flagged) without having *no* usable solution.
+`run_prebp` excluded antennas only when every failed one had none at all, so
+it excluded neither and stopped.
+
+Finding 161 met the same thing at the bandpass (C03 and C05 in Band 5, noise
+keeping up to 10%) and settled it there: an antenna that fails the
+per-antenna check on its own, with at most
+`1 - max_caltable_group_flagged_fraction` (20%) of its solutions usable, is
+excluded. The pre-bandpass solve
+now uses the same rule (`bandpass_quarantine_max_usable_fraction`), and the
+quarantine record says so. Every other limit stands: ANTENNA1 must be the only
+failed grouping, at most `calibration_max_auto_quarantine_delay_antennas` per
+event (2 in the ilifu config.yaml), the array's total within
+`calibration_max_auto_quarantine_delay_fraction`, at least
+`min_antennas_after_delay_quarantine` left, and never the reference antenna.
+Delay and pre-bandpass are solved again without them, as before.
+
+2 new tests (the 39_077 case from per-antenna QA, C03 none and the other 7 of
+106; an antenna keeping more than a fifth is not excluded), 1 updated. 1657
+pass.
+
+Also seen on this resume: the stage fingerprints of inspection, flagging and
+calibration bind the Measurement Set's instance identity, which includes the
+device number of the file system (`st_dev`). That number belongs to the node's
+mount, and differed between compute-215 and compute-105: inspection was
+re-adopted through its unchanged command, and the failed flagging attempt
+through `legacy_flagging_attempt_is_compatible`. A completed flagging or a
+failed calibration has no such route, so a resume must run on the node of the
+last attempt (`sbatch --nodelist=...`) until the identity stops depending on
+the node. Not changed yet.
+
+### 178. The calibration's gain plots were lost on every multi-field run
+
+39_077's calibration (run directly from calibration.py on jupyter-008,
+2026-11-20 11:11-13:47 SAST) drew both bandpass plots but none of the phase,
+scan-phase, amplitude or flux gain plots: `qa_plot_status.json` gave "The
+truth value of an array with more than one element is ambiguous" for each.
+`plot_caltable_time_series` labelled its fields with
+`list(data.get("field_names") or [])`, and the table tool returns the FIELD
+subtable's names as a numpy array, which has no truth value once it holds
+more than one name. A calibration table keeps every field of its Measurement
+Set, so every calibration lost these four plots, on uGMRT and MeerKAT alike,
+since the field names were added. The self-calibration gain plots were spared
+because a split target holds one field. The stability summary had met the same
+thing with the antenna names and uses `_name_list`; the plot now does too.
+
+1 new test (both hands on two of four fields, names as a numpy array: the plot
+is written and each series is labelled by its calibrator). 1658 pass.
+
+### 179. WSClean counts channels up in frequency; Band 3's run down
+
+39_077's target chain (job 14654024, 2026-11-20) read channels 154-1946 from
+the products (500 to 325 MHz: the flagging masked 0-153 above 500 MHz and 5%
+at each end) and, averaged by two, gave WSClean `-channel-range 77 973`.
+uGMRT's lower-sideband bands record their channels from the top of the band
+down (514.95 to 315.05 MHz here), and WSClean counts `-channel-range` up in
+frequency: it imaged 330.1-504.9 MHz. Its own log says so twice: the first
+sub-band's longest baseline, 27245.9 wavelengths, is 23.72 km at 344.39 MHz,
+the top of averaged channels 77-150 counted up (the sub-band slope gives the
+23.72 km), and the top sub-band gridded 35% fewer visibilities than its
+neighbours, the share of it above 500 MHz, which is flagged. 325-330 MHz,
+2.9% of the channels with data, is never imaged; the 5 MHz above 500 MHz are
+imaged empty. The scan measurement (`select_scans.py`, CASA) counts in the
+data's order and was right.
+
+`run_targets.averaged_channel_range`, which gives every WSClean step its
+range, now turns it round where the products record channels that run down
+(`target_channel_order`: the inspection's channel frequencies, the
+calibration stage's averaging): Band 3's 154-1946 become 51-947 averaged by
+two, 102-1894 without. `select_scans.py` keeps the data's order. Channels
+that run down and do not average into whole ones are refused, since how
+many there are would be a guess. `experiment_wsclean_image.py`, run alone,
+measured its range with flagdata in the data's order too and now turns it
+round from the Measurement Set's own CHAN_FREQ (`counted_up`). Bands whose
+channels run up (Band 4, Band 5, MeerKAT) are unchanged.
+
+For 39_077 itself the cost is about 1.5% in noise. The fix must not reach
+its running chain: the later stages would image 325-330 MHz, where the field
+stage wrote no model and the peel took nothing out.
+
+5 new tests (Band 3 as recorded, through the chain and alone; the products'
+channel order; channels that run up given as they are; a descending band
+that does not average whole refused). 1663 pass.
+
+### 180. A run stopped on one node goes on on another
+
+Finding 177 left this open: the stage fingerprints of inspection, flagging
+and calibration, and the calibration's record of each split target, bind a
+Measurement Set's identity, and both identities held the device number of
+the file system (`st_dev`). On ilifu each node mounts /idia under its own
+(50 on jupyter-008; compute-215 and compute-105 differed), while the inode
+numbers are the file system's own (39_077's split COSMOSc.ms: 3301097602752
+on every node). So a completed flagging or a failed calibration could be
+resumed only on the node of the last attempt; 39_077's calibration had to be
+run directly from calibration.py instead. Before every COSMOS-200hr session
+goes through the pipeline, where a stop on one node and a restart on
+another will happen, the device number is left out:
+`imaging_safety.measurement_set_instance_identity` (schema 2) and
+`PipelineRunner.measurement_set_identity` (schema 3) bind the inodes, sizes,
+modification times and metadata contents as before. A table swapped at the
+same path still changes both.
+
+The identities of runs recorded before this change no longer match, so such
+a run cannot be resumed by pipeline.py with this code; 39_077_03APR21's
+products are complete, and its target chain does not read them.
+
+1 new test (the same Measurement Set seen under another device number gives
+both identities unchanged; with the device number put back it fails), 1
+updated (schema 3). 1724 pass.
+
+### 181. CASA cannot import a GMRT file of more than 4,194,304 groups
+
+Three COSMOS-200hr nights (39_077_08FEB21, 14MAR21, 30MAR21; LTA files of
+1.42-1.47 TB) stopped one second into importgmrt (2026-11-25, jobs
+14683724, 14683756, 14683772): "std::bad_alloc", the process at 0.4 GiB
+resident, the job's 120 GiB full of nothing but page cache from gvfits.
+casacore's `MSFitsInput::readRandomGroupUVFits` estimates the memory a
+random-groups file needs as `int estMem = gcount * nIF / 1024 * nStokes *
+nChan * 8 * 2` and fills the table column-wise, holding the whole file in
+memory, when `estMem` is below the machine's memory and below 1000000. For
+2 polarisations and 16384 channels the product is `(gcount/1024) * 524288`,
+which passes 2^31 at 4,194,304 groups and wraps negative: the column-wise
+path then asks for the whole file (about 2 TB here) at once. These files
+hold 4.75-4.92 million groups (records x 435 baselines); every other
+COSMOS-200hr file holds at most 3.90 million (0.93 of the limit) and was
+left alone. More memory does not help.
+
+`lta_convert.convert` (and its command line) now takes `scans`, which
+comments out every other scan in listscan's log, as the log says to, before
+gvfits runs, and records the selection (a conversion is reused only for the
+same scans); and `checksum=False`, which identifies the LTA file by size and
+modification time instead of reading it all for its SHA-256. The pipeline
+does not use either: ORBIT_B3_half.sbatch converts each half of such a night
+(each with its own flux calibrator, the phase calibrator's scan at the
+boundary in both, 2.2-2.6 million groups) and runs the pipeline on that
+FITS, removing it once calibrated.
+
+5 new tests (only the scans asked for reach gvfits and are recorded; a scan
+not in the log is refused before gvfits; no checksum reads no LTA; the
+command line; scan lists). 1729 pass.
+
+### 182. An antenna lost in a calibrator gain table stopped the whole night
+
+Four COSMOS-200hr nights stopped in calibration (2026-11-26 to 30) because
+one antenna had almost no usable solutions in a table solved after the
+bandpass: W05 kept 4% of its amplitude solutions on 39_077_20JAN21, W02 17%
+on 09MAR21, S04 14% of its scan-averaged phases on 15MAR21, and on 24FEB21
+the reference antenna C00 kept none of its scan-averaged phases (25% of its
+30-second ones), with C13 and W01 at 11%. The delay, pre-bandpass and
+bandpass solves already excluded such an antenna and solved again; the gain
+tables raised instead, and the reference antenna was never excluded.
+
+`recover_unsolvable_gain_table` now does for phase.cal, phase_scan.cal and
+amp.cal what the bandpass does: an antenna with at most a fifth of its
+solutions usable, when antennas are the table's only failure, is excluded
+within the same limits (per event, share of the array, antennas left), and
+every table solved so far is solved again without it. phase.cal keeps its T
+to G fallback and tries T again after an exclusion. When the antenna lost is
+the run's own reference antenna, `switch_reference_antenna` refers the run to
+another (most usable solutions in that table; the telescope's preferred
+reference antennas first, within 5%), records it in
+calibration/reference_antenna_switch.json for resumed runs, and excludes the
+old one; a reference given with --reference-antenna is never replaced. The
+gain solves themselves are unchanged (solve_phase_table, solve_phase_scan_table
+and solve_amp_table are the former bodies). A code-only change: failed runs
+resume from their checkpoints. 24FEB21 (five antennas out) and 20JAN21 (five)
+also need calibration_max_auto_quarantine_delay_fraction 0.20, and 28MAR21
+(C03, E04, E05, E06 dead in the pre-bandpass solve at once)
+calibration_max_auto_quarantine_delay_antennas 4; both are failure policy.
+
+10 new tests (tests/test_gain_table_quarantine.py); two gaintype tests now
+give the transfer solve its table check and expect the recovery's message.
+
+### 183. One sub-image of WSClean's parallel clean ran away, unseen
+
+16 cleans of the COSMOS-200hr chains (WSClean 3.6, sub-images of 2560
+pixels, robust 0/0.25/0.5, 2026-11-25 to 30) used all 500,000 iterations
+their -niter allowed; the 34 that converged took 26,000 to 192,000. In each,
+one sub-image cleaned scale-0 components of growing size and alternating
+sign on neighbouring pixels along one pixel column (an edge of the sub-image),
+for hundreds of thousands of iterations in the last major iteration, up to
++-1.1 Jy/beam in a field whose brightest source is 27 mJy/beam: 39_077_03APR21's
+robust-0 image came out at 649 uJy/beam against 21.9 for its data, 25DEC20's
+robust-0.5 at 68.6 against 12.9. Final images of 03APR21, 25DEC20, 26JAN21,
+09FEB21, 19FEB21 and 27JAN21 were hit, and the self-calibration models of
+26JAN21's and 09FEB21's target stage (amplitude1-3, bandpass) and of four
+field stages. DivergenceWatch (its test of a rising noise) did not see it:
+the run ended on the iteration limit with no next major iteration in which
+the noise could rise, and where it did see a rise (25DEC20) the retry without
+the largest scale ran away again in the same way.
+
+`DivergenceWatch` now also stops a clean that uses all its iterations (the
+parallel clean's "nr. of iterations reached", the whole clean's "Maximum
+number of minor deconvolution iterations", or an iteration count at -niter);
+`calmer` first takes the split away (whole-image clean, otherwise the same),
+then the largest scale as before, and the rungs after a whole clean stay
+whole. `run_targets.py --redo images|target|field` sets aside (renames
+*.superseded.N) a finished target's final images, beam corrections, restored
+copies and source lists, its whole recipe on peeled data, or everything from the field stage on, and makes them
+again.
+
+8 new tests in test_experiment_wsclean_image.py (four Band 4 divergence
+tests now give --parallel-deconvolution 0, as that clean was WSClean 3.1's,
+whole), 6 in test_run_targets.py (--redo images, target and field).
+
+(The cause and the first remedy given here were wrong; see 185.)
+
+### 184. One unanswered question to WSClean's container stopped a stage
+
+39_077_05APR21's field stage stopped at its eleventh round (2026-11-26
+12:53 UTC): `singularity exec wsclean-latest.sif wsclean --version` gave no
+answer once, after ten rounds on the same container, and the version check
+ended the run. `wsclean_capabilities` now asks three times, a minute apart,
+before it gives up. 2 new tests. 1755 pass in all.
+
+### 185. The runaways of 183 are a source the clean cannot model, not the split
+
+With 183 on ilifu (2026-11-30 15:31 SAST) the watch caught every runaway,
+and every rung after it ran away too: cleaned whole instead of in
+sub-images, then without the 30-pixel scale, then without multi-scale
+(25DEC20's final image; 26JAN21's and 09FEB21's first target-stage model,
+two to three hours a rung at 8192 pixels; 03APR21's and 19FEB21's finals
+going the same way). The components lie where the brightest source in the
+field leaves what it does after peeling: 74 mJy/beam apparent, 61 arcmin
+out, just beyond the bottom-left corner of the 3072-pixel model images and
+inside the 8192-pixel finals. In 26JAN21's model 43.5 of the 44.3 Jy of
+components (+23.2 / -21.1 Jy, 5.1 million) lie within 150 pixels of the
+image's edge, the largest +-50-70 mJy at x = 2-17; the Stokes V image of the
+same data, never cleaned, has 106 uJy/beam rms along that edge (420 in the
+corner) against 14.5 in the middle and 15 along the other edges. In the
+finals the runaway follows a straight spoke from that source (25DEC20:
+x = 2540, y = 1053 down to 171). A threshold of 1 sigma of the whole image
+puts that structure in the mask, and nothing in the image can model it.
+
+`calmer` now first gives a clean with one noise for the whole image a
+threshold that follows the local noise (-local-rms), keeping everything
+else (sub-images too), then takes the largest scale as before; the
+whole-image rung is gone (183's tests of it replaced). Whether -local-rms
+stops these runaways is not yet seen on data: the stopped chains continue
+from the step that failed when given again. 1754 pass.
+
+### 186. A clean can end and leave no image; more remedies before the scales
+
+185's experiment_wsclean_image.py was not uploaded, and with 183's on ilifu
+(2026-11-30 to 12-03) three more things showed. (1) A clean can end without
+running out of iterations and without its noise doubling, and still leave
+no image: 39_077_03APR21's robust 0 at 704 uJy/beam against 21.9 for its
+data, 19FEB21's robust 0 at 2115 against 17.4 and robust 0.25 at 561, with a
+negative beside the brightest sources -91% to -103% of their peaks; the
+chains marked them finished. (2) The whole-image and fewer-scale rungs
+failed on every runaway (16FEB21 second part, 26MAR21, 06FEB21's field,
+27JAN21, 30MAR21 and 08FEB21 first halves' models), at 4 to 15 hours a rung.
+(3) The runaways keep to the image's edge in the 3072-pixel models.
+
+`broken_image` now judges every image a clean leaves: more than
+BROKEN_NOISE_RATIO (3) times the noise of the data, or a negative beside the
+brightest sources deeper than BROKEN_NEGATIVE (-50%) of their peaks, is a
+divergence (54 converged images: at most 1.71 times, never deeper than
+-15%). `calmer` now gives, each keeping the one before: a local-noise
+threshold, then the image's edges left out of the clean (`-fits-mask` of the
+run's own grid without its outer 5% on each side, `write_edge_mask`), then a
+clean to 3 sigma, then the largest scale as before. A WSClean that will not
+take the mask beside -auto-mask goes on without it. None of these is yet
+seen on data. 10 new tests; the ladder tests follow the new order.
+
+### 187. The chain referred its solves to an antenna calibration had left out
+
+182 let calibration exclude 39_077_24FEB21's reference antenna C00 and refer
+its solves to C08 (calibration/reference_antenna_switch.json). The chain's
+recipe still gave CASA its own list, C00 first: the field stage's delay
+solve flagged every antenna and the stage stopped (2026-11-30 21:26 SAST).
+`run_targets.calibration_refants` now gives the recipe, peeling and the
+target stage the antenna calibration referred to first and leaves out every
+antenna calibration excluded, for uGMRT; the recipe's own list stands when
+neither applies (C03 is out on most nights and is not in it). A --refant
+given is kept. 4 new tests. 1768 pass.
+
+### 188. The local-noise threshold ends the runaways; the noise check misfired
+
+With 186's experiment_wsclean_image.py on ilifu (2026-12-05), every one of
+the eight images the first three chains made (39_077_25DEC20 and 09FEB21's
+three final images, the models of 26JAN21) ran away with the set-up asked
+for and converged on the first remedy, the threshold that follows the
+local noise (-local-rms): 09FEB21's robust 0 at 14.9 uJy/beam against 13.4
+for its data (1.11 times), 25DEC20's at 16.7 against 14.5. The edge mask and
+the shallow clean were never needed there.
+
+But `broken_image` called 26JAN21's second amplitude model, which converged
+under -local-rms, no image at 3.2 times the noise of its data; the edges left
+out, the 3-sigma clean, fewer scales and no scales all gave 3.1 to 3.2 times,
+and the chain stopped. Of the campaign's 284 images, the 13 that were no
+image went to -76% to -115% beside their sources (at 2.2 to 122 times the
+noise); the other 271 never deeper than -19%, at up to 1.81 times (finals),
+2.05 (8192-pixel models) and 3.09 (3072-pixel models, which take in the
+sidelobes of a source beyond their edge). The negative alone parts them;
+the noise sign at three times only misfired. BROKEN_NOISE_RATIO is now 10.
+2 new tests (26JAN21's model passes; 03APR21's robust 0, the least broken by
+noise, still fails). 1770 pass.
+
+### 189. Peeling's images were judged by a field's sign; a runaway ended short
+
+With 188's experiment_wsclean_image.py on ilifu (2026-12-08), two things.
+
+(1) 39_077_06FEB21's chain stopped at peeling (13:05 SAST): the image of its
+first source before any round was called no image at -98% beside its
+sources, and every remedy gave -98% again. The data of a peeled source are
+that source and what the subtraction of the field around it left; those
+leftovers are the other "sources" in its image, as deep below as they stand
+above. Of 1125 images of peeling on 27 runs, 83 that cleaned at up to 2.3
+times the noise of their data went to -51% to -350% beside their sources
+(09FEB21's first source -107% before and -120% at the end, on the
+campaign's best night); the five above ten times the noise (12.8 to 75)
+were runaways, and later rounds of the same source came back to 1.2 to 2.3
+times. 188's 284 images held no image of peeling. `peel_sources` now gives
+the recipe `--extracted`, the recipe gives it to every image and model, and
+`broken_image(..., negative=False)` judges those by their noise alone; the
+image of the field after peeling is still judged as a field.
+
+(2) 39_077_16FEB21's second half, robust 0.25: the clean put +-2 mJy/beam
+back and forth on one pixel up to iteration 470,000 and then ended on
+WSClean's auto-mask rule, short of the 500,000 that DivergenceWatch waited
+for: 28.8 uJy/beam, 1.73 times the noise of its data, where its robust 0
+converged at 1.19 times. No clean of this campaign that converged took
+more than 192,000 iterations (November), and those of 8 December, on the
+local noise, 1,800 to 32,000. The watch now stops a clean at
+RUNAWAY_FRACTION (three fifths) of its -niter, and the next set-up follows.
+8 new tests, one changed (the 1000-iteration watch stops at 600). 1778 pass.
+
+### 190. A night peeled on runaway models is peeled again, its field kept
+
+39_077_26JAN21 has the quietest data of the campaign (10.3 to 11.1 uJy/beam
+in its final images' Stokes V), and its final images came out at 19.4,
+20.2 and 24.2 uJy/beam (robust 0, 0.25, 0.5): 1.75 to 2.33 times. Its field's
+models stood at 1.2 times the noise of their data and its field's final
+image at 1.55; after peeling, the target's models stood at 2.9 to 3.7 times
+and its final image at 1.75. Peeling made it worse, where on the other
+nights it made the final image better or left it as it was (05JAN21 1.48 to
+1.27, 05APR21 1.48 to 1.40, 09FEB21 1.13 to 1.11). Its first source (99
+mJy/beam, 61' out) was peeled on 2026-11-26, before the remedies of 186:
+the image before any round at 47 times, the first two amplitude models at
+43 and 75, the final image at 3.7. On the two other nights where a model of
+peeling ran away (09FEB21, 25DEC20), the next rounds brought it back to 1.2
+to 1.9 times, and their final images are among the campaign's best (1.11
+and 1.15 times).
+
+`--redo peel` sets aside the peeling and the target's recipe and keeps the
+field's: the night does not have to make its field again (8 hours) to be
+peeled again (about 11) under 189's checks. 1 new test. 1779 pass.
+
+### 191. The total-flag limits counted flags the next step takes back
+
+Two COSMOS-200hr calibrations stopped in the corrected-data flagging pass
+on its limits for how much is flagged in all: 39_077_15MAR21 at "total
+fraction 0.7539 exceeds 0.7000; field 1041+027 total 0.9061 exceeds 0.8500",
+and 30MAR21's second half at 0.8805 (phase calibrator 0.9019, target
+0.9062). The pass judges the flags as it leaves them: the raw-data flagging
+(A), plus every visibility whose provisional round-1 solution failed (B),
+plus what tfcrop, rflag and the extension found (C). The step that runs
+straight after it, `release_provisional_solution_flags`, takes back B's
+part, so round 2 starts from A plus the detectors' finds; the limits were
+written before that step existed and still counted B. On 15MAR21 the
+raw-data flagging had left 23.8% and the detectors added 3.4%, so about 27%
+remained once released, against 75.4% judged. 30MAR21's second half: 16.4%
+and 1.3%, about 18%, against 88.1%.
+
+When a release follows (`provisional_flags_will_be_released`: the state
+before the round-1 applycal was saved and its flag version is there), the
+pass judges only its limits on what it adds and records
+`total_limits_after_release`; the release judges the totals on a summary
+of the flags round 2 starts from. Broken, they stop the calibration as
+before, with the flags put back to what the pass left, so a second attempt
+releases from the same state and judges the same. When nothing can be
+released, the totals are judged on the flags kept. The release only takes
+flags away, so a night stopped by the totals now was stopped before too.
+
+The limits on what the pass adds are unchanged: 27FEB21 (15.1% added, the
+target 16.4%) and 16FEB21's first part (11.0%) still stop at 0.10. Those
+limits are recipe keys, so relaxing them needs new run folders. 11 new
+tests. 1790 pass.
+
 ## Orchestration checks that came back clean
 
 Worth recording, since these are the claims most worth doubting:

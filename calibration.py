@@ -1431,6 +1431,111 @@ class CalibrationManager:
 
     # ---------------------------------------------------------
 
+    # How far below the best usable share in the table that lost the
+    # reference an antenna of the telescope's preferred list may be and
+    # still be chosen before it (the flagging stage's tolerance).
+    REFERENCE_SWITCH_TOLERANCE = 0.05
+
+    def reference_switch_path(self):
+
+        return self.caldir / "reference_antenna_switch.json"
+
+    def read_reference_switch(self):
+        """This run's switch of reference antenna, if it made one."""
+
+        try:
+            record = json.loads(self.reference_switch_path().read_text())
+        except (OSError, ValueError, TypeError):
+            return None
+        if not isinstance(record, dict) or not record.get("reference_antenna"):
+            return None
+        expected = str(Path(self.input_ms).expanduser().resolve())
+        if record.get("measurement_set") != expected:
+            return None
+        return record
+
+    def replacement_reference_antenna(self, excluded, filename):
+        """The antenna to refer the solves to once the reference is lost.
+
+        Of the antennas the table that lost it solved, not excluded, those
+        with the most usable solutions; the telescope's preferred reference
+        antennas first, in their order, when within
+        ``REFERENCE_SWITCH_TOLERANCE`` of the best.
+        """
+
+        try:
+            qa = json.loads(self.caltable_qa_path(filename).read_text())
+            groups = qa["group_metrics"]["ANTENNA1"]["groups"]
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        mapping = self.inspection_antenna_id_name_map()
+        already = {
+            str(item.get("name"))
+            for item in self.delay_quarantine.get("antennas", [])
+        }
+        candidates = {}
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict) or group.get("status") != "passed":
+                continue
+            try:
+                name = mapping[int(group["value"])]
+                share = float(group["usable_fraction"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if name in excluded or name in already or not share > 0:
+                continue
+            candidates[name] = share
+        if not candidates:
+            return None
+        best = max(candidates.values())
+        try:
+            preferred = TELESCOPE_PROFILE_MODULE.get_telescope_profile(
+                self.telescope
+            ).get("preferred_refants", [])
+        except Exception:
+            preferred = []
+        for name in preferred:
+            if candidates.get(name, -1.0) >= best - self.REFERENCE_SWITCH_TOLERANCE:
+                return name
+        return sorted(candidates, key=lambda name: (-candidates[name], name))[0]
+
+    def switch_reference_antenna(self, reference, excluded, filename, reason):
+        """Refer this run's solves to another antenna than ``reference``.
+
+        Only the run's own choice is changed, never one given on the
+        command line. The choice is kept on disk with its reason.
+        """
+
+        overrides = getattr(self, "field_overrides", None) or {}
+        if overrides.get("reference_antenna"):
+            raise RuntimeError(
+                f"Reference antenna {reference} has {reason} in {filename}. "
+                "It was given as --reference-antenna; give another."
+            )
+        replacement = self.replacement_reference_antenna(excluded, filename)
+        if not replacement:
+            raise RuntimeError(
+                f"Reference antenna {reference} has {reason} in {filename}, "
+                "and no other antenna has solutions there to take its "
+                "place. Select a different --reference-antenna."
+            )
+        record = {
+            "schema_version": 1,
+            "measurement_set": str(Path(self.input_ms).expanduser().resolve()),
+            "reference_antenna": replacement,
+            "replaced": reference,
+            "table": str(self.caldir / filename),
+            "reason": reason,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        self.write_atomic_json(self.reference_switch_path(), record)
+        print(
+            f"WARNING: reference antenna {reference} has {reason} in "
+            f"{filename}; the solves of this run are referred to "
+            f"{replacement} instead, and {reference} is excluded."
+        )
+        return replacement
+
     def quarantine_failed_delay_antennas(self, antenna_ids):
         """Commit one bounded delay exclusion and return antenna names."""
 
@@ -1590,20 +1695,18 @@ class CalibrationManager:
             ) from exc
 
         names = [item["name"] for item in antennas]
-        reference = self.get_reference_antenna()
-        if reference in names:
-            raise RuntimeError(
-                f"Reference antenna {reference} has {reason} in {filename}. "
-                "Select a different --reference-antenna; it will not be "
-                "quarantined automatically."
-            )
-
         existing = {
             int(item["id"]): item
             for item in self.delay_quarantine.get("antennas", [])
         }
         if any(value in existing for value in antenna_ids):
             return []
+
+        reference = self.get_reference_antenna()
+        if reference in names:
+            # Every caller solves again, against the new reference, each
+            # table solved so far.
+            self.switch_reference_antenna(reference, names, filename, reason)
         existing.update({item["id"]: item for item in antennas})
         record = {
             "schema_version": 1,
@@ -1977,6 +2080,18 @@ class CalibrationManager:
         if override:
 
             return self.validate_reference_antenna(override)
+
+        # Priority 0:
+        # this run's own switch, made when the recommended antenna stopped
+        # working (kept on disk, so a resumed run solves against the same)
+
+        switched = self.read_reference_switch()
+
+        if switched:
+
+            return self.validate_reference_antenna(
+                switched["reference_antenna"]
+            )
 
         # Priority 1:
         # flagging recommendation
@@ -3041,6 +3156,7 @@ class CalibrationManager:
             "amp",
             "fluxscale",
             "applycal",
+            "polarisation",
             "split",
             "qa",
             "calibration",
@@ -3144,6 +3260,7 @@ class CalibrationManager:
                 "fluxscale",
                 "applycal",
                 f"{self.telescope}_round2_complete",
+                "polarisation",
                 "split",
                 "calibration",
             ]
@@ -3439,11 +3556,20 @@ class CalibrationManager:
         self.solve_prebp_table()
         valid, reason = self.caltable_status("prebp.cal")
         if not valid:
-            failed_ids = self.failed_delay_antenna_ids("prebp.cal")
+            # As at the bandpass, noise alone passes SNR 3 now and then, so
+            # an antenna that is not working keeps a few solutions by
+            # chance: on 3C147 in 39_077 (2026-11-20) E02 kept 7 of 106
+            # beside C03's none, and requiring none stopped the run on both.
+            usable_limit = self.bandpass_quarantine_max_usable_fraction()
+            failed_ids = self.failed_delay_antenna_ids(
+                "prebp.cal",
+                max_usable_fraction=usable_limit,
+            )
             quarantined = self.quarantine_unsolvable_antennas(
                 failed_ids,
                 "prebp.cal",
-                "no usable pre-bandpass phase solution",
+                "no usable pre-bandpass phase solution (at most "
+                f"{usable_limit:.0%} of intervals usable)",
             )
             if not quarantined:
                 raise RuntimeError(
@@ -3536,9 +3662,10 @@ class CalibrationManager:
     def bandpass_quarantine_max_usable_fraction(self):
         """The usable share at or below which an antenna is excluded.
 
-        An antenna that fails the per-antenna table check on its own (more
-        than ``max_caltable_group_flagged_fraction`` of its bandpass
-        solutions flagged) has no signal at the calibrator worth keeping.
+        Used by the bandpass and the pre-bandpass phase solve. An antenna
+        that fails the per-antenna table check on its own (more than
+        ``max_caltable_group_flagged_fraction`` of its solutions flagged)
+        has no signal at the calibrator worth keeping.
         In the Band 5 data of 2021-02-22, C03 and C05 failed SNR 3 in every
         channel on the 27-minute 3C48 scan (C05 kept 1%, by chance), while
         every other antenna kept 94%, the rest being the band edges; on the
@@ -3668,12 +3795,102 @@ class CalibrationManager:
 
     # ---------------------------------------------------------
 
+    # The tables an antenna excluded at one of them took part in, in the
+    # order they are solved.
+    GAIN_SOLVE_ORDER = (
+        "delay.cal", "prebp.cal", "bandpass.cal",
+        "phase.cal", "phase_scan.cal", "amp.cal",
+    )
+    GAIN_TABLE_SOLUTIONS = {
+        "phase.cal": "calibrator phase",
+        "phase_scan.cal": "scan-averaged phase",
+        "amp.cal": "amplitude",
+    }
+
+    def recover_unsolvable_gain_table(self, filename, reason):
+        """Exclude antennas a calibrator gain table could not use, and solve again.
+
+        The delay, pre-bandpass and bandpass solves did this already; the
+        gain tables after them stopped the run instead, so one antenna that
+        stopped working during a night lost the whole night. In 39_077
+        (uGMRT Band 3, 2026-11-25 to 30): W05 kept 4% of its amplitude
+        solutions on 20JAN21 and W02 17% on 09MAR21; S04 14% of its
+        scan-averaged phases on 15MAR21; on 24FEB21 the reference antenna
+        C00 none of them (and 25% of its 30-second phases), with C13 and
+        W01 at 11%.
+
+        The rule and the limits are the bandpass's: an antenna counts when at
+        most a fifth of its solutions are usable, and only when antennas are
+        the table's only failure. Every table solved so far took part with
+        it, so all of them are solved again, without it.
+        """
+
+        usable_limit = self.bandpass_quarantine_max_usable_fraction()
+        failed_ids = self.failed_delay_antenna_ids(
+            filename,
+            max_usable_fraction=usable_limit,
+        )
+        if not failed_ids:
+            raise RuntimeError(
+                self.unsolvable_table_message(filename, reason, failed_ids)
+            )
+        quarantined = self.quarantine_unsolvable_antennas(
+            failed_ids,
+            filename,
+            f"no usable {self.GAIN_TABLE_SOLUTIONS[filename]} solution (at "
+            f"most {usable_limit:.0%} of intervals usable)",
+        )
+        if not quarantined:
+            raise RuntimeError(
+                self.unsolvable_table_message(filename, reason, failed_ids)
+            )
+
+        position = self.GAIN_SOLVE_ORDER.index(filename)
+        for name in self.GAIN_SOLVE_ORDER[:position + 1]:
+            self.archive_uncheckpointed_caltable(name)
+        self.solve_delay_table()
+        self.require_caltable("delay.cal")
+        self.solve_prebp_table()
+        self.require_caltable("prebp.cal")
+        self.solve_bandpass_table()
+        self.require_caltable("bandpass.cal")
+        if position >= self.GAIN_SOLVE_ORDER.index("phase.cal"):
+            valid, why = self.solve_phase_table()
+            if not valid:
+                raise RuntimeError(
+                    "CASA did not produce a usable calibration table "
+                    f"{self.caldir / 'phase.cal'} without "
+                    f"{', '.join(quarantined)}: {why}"
+                )
+        if position >= self.GAIN_SOLVE_ORDER.index("phase_scan.cal"):
+            self.solve_phase_scan_table()
+            self.require_caltable("phase_scan.cal")
+        if position >= self.GAIN_SOLVE_ORDER.index("amp.cal"):
+            self.solve_amp_table()
+
     def run_phasecal(self):
 
         if self.caltable_checkpoint_ready("phase", "phase.cal"):
 
             print("Phase calibration already completed.")
             return
+
+        valid, reason = self.solve_phase_table()
+        if not valid:
+            self.recover_unsolvable_gain_table("phase.cal", reason)
+
+        self.require_caltable("phase.cal")
+
+        self.mark_checkpoint(
+            "phase"
+        )
+
+    def solve_phase_table(self):
+        """Solve phase.cal; return whether it passed its check, and why not.
+
+        One phase for both hands (T) unless this run has switched to one
+        per hand (G); where T fails and G passes, the run switches.
+        """
 
         phasecals = self.get_phase_calibrators()
         fluxcals = self.get_flux_calibrators()
@@ -3758,18 +3975,14 @@ class CalibrationManager:
             solve("G")
             valid_g, reason_g = self.caltable_status("phase.cal")
             if not valid_g:
-                raise RuntimeError(
-                    "CASA did not produce a usable calibration table "
-                    f"{self.caldir / 'phase.cal'} with one phase for both "
-                    f"hands (T: {reason}) or one per hand (G: {reason_g})."
+                return False, (
+                    f"neither one phase for both hands (T: {reason}) nor "
+                    f"one per hand (G: {reason_g}) passed"
                 )
             self.record_gaintype_switch("phase.cal", reason)
+            return True, ""
 
-        self.require_caltable("phase.cal")
-
-        self.mark_checkpoint(
-            "phase"
-        )
+        return valid, reason
 
     # ---------------------------------------------------------
 
@@ -3844,6 +4057,18 @@ class CalibrationManager:
             print("Scan-averaged phase calibration already completed.")
             return
 
+        self.solve_phase_scan_table()
+        valid, reason = self.caltable_status("phase_scan.cal")
+        if not valid:
+            self.recover_unsolvable_gain_table("phase_scan.cal", reason)
+
+        self.require_caltable("phase_scan.cal")
+
+        self.mark_checkpoint("phase_scan")
+
+    def solve_phase_scan_table(self):
+        """Solve phase_scan.cal, one phase per calibrator scan."""
+
         phasecals = self.get_phase_calibrators()
         fluxcals = self.get_flux_calibrators()
         bandpasscal = self.get_bandpass_calibrator()
@@ -3884,10 +4109,6 @@ class CalibrationManager:
             gainfield=[bandpasscal, bandpasscal],
         )
 
-        self.require_caltable("phase_scan.cal")
-
-        self.mark_checkpoint("phase_scan")
-
     # ---------------------------------------------------------
 
     def run_ampcal(self):
@@ -3896,6 +4117,20 @@ class CalibrationManager:
 
             print("Amplitude calibration already completed.")
             return
+
+        self.solve_amp_table()
+        valid, reason = self.caltable_status("amp.cal")
+        if not valid:
+            self.recover_unsolvable_gain_table("amp.cal", reason)
+
+        self.require_caltable("amp.cal")
+
+        self.mark_checkpoint(
+            "amp"
+        )
+
+    def solve_amp_table(self):
+        """Solve amp.cal, amplitude and phase over the amplitude interval."""
 
         phasecals = self.get_phase_calibrators()
         fluxcals = self.get_flux_calibrators()
@@ -4000,12 +4235,6 @@ class CalibrationManager:
             ],
 
             gainfield=[bandpasscal, bandpasscal, ""]
-        )
-
-        self.require_caltable("amp.cal")
-
-        self.mark_checkpoint(
-            "amp"
         )
 
     # =========================================================
@@ -4378,37 +4607,9 @@ class CalibrationManager:
         self.write_atomic_json(report_path, report)
         return tables
 
-    def run_applycal(self):
-
-        if self.checkpoint_exists("applycal"):
-
-            opened = False
-
-            try:
-
-                tb.open(self.ms)
-                opened = True
-                corrected_exists = "CORRECTED_DATA" in tb.colnames()
-
-            finally:
-
-                if opened:
-
-                    tb.close()
-
-            if corrected_exists:
-
-                print(
-                    "Applycal already completed."
-                )
-
-                return
-
-            print(
-                "WARNING: applycal checkpoint is stale because "
-                "CORRECTED_DATA is missing; applying solutions again."
-            )
-            (self.caldir / "applycal.done").unlink()
+    def applications(self):
+        """(field, gain field, phase table, amplitude table) for each field
+        the calibration is applied to: calibrators first, then targets."""
 
         phasecals = self.get_phase_calibrators()
         fluxcals = self.get_flux_calibrators()
@@ -4468,6 +4669,45 @@ class CalibrationManager:
                 target_tables["phase"],
                 target_tables["flux"],
             )
+
+        return applications
+
+    def run_applycal(self):
+
+        if self.checkpoint_exists("applycal"):
+
+            opened = False
+
+            try:
+
+                tb.open(self.ms)
+                opened = True
+                corrected_exists = "CORRECTED_DATA" in tb.colnames()
+
+            finally:
+
+                if opened:
+
+                    tb.close()
+
+            if corrected_exists:
+
+                print(
+                    "Applycal already completed."
+                )
+
+                return
+
+            print(
+                "WARNING: applycal checkpoint is stale because "
+                "CORRECTED_DATA is missing; applying solutions again."
+            )
+            (self.caldir / "applycal.done").unlink()
+
+        bandpasscal = (
+            self.get_bandpass_calibrator()
+        )
+        applications = self.applications()
 
         print(
             "Applying calibration to calibrators and targets using the "
@@ -4762,6 +5002,122 @@ class CalibrationManager:
             os.fsync(handle.fileno())
         os.replace(temporary, path)
 
+    def postcal_fields(self, telescope_label=None):
+        """The fields the corrected-data flagging pass and its limits cover."""
+
+        fields = list(dict.fromkeys(
+            field
+            for field in (
+                self.get_flux_calibrators() +
+                [self.get_bandpass_calibrator()] +
+                self.get_phase_calibrators() +
+                self.get_targets()
+            )
+            if field
+        ))
+        if not fields:
+            label = telescope_label or (
+                "uGMRT" if self.telescope == "ugmrt" else "MeerKAT"
+            )
+            raise RuntimeError(
+                "No calibrator or target fields are available for the "
+                f"{label} corrected-data flagging pass."
+            )
+        return fields
+
+    def postcal_new_flag_violations(self, before, after):
+        """The limits on what the corrected-data detectors add that are broken."""
+
+        max_new = float(self.task_config.get(
+            "postcal_max_new_fraction", 0.20
+        ))
+        max_group_new = float(self.task_config.get(
+            "postcal_max_group_new_fraction", 0.30
+        ))
+        violations = []
+        new_fraction = max(
+            0.0,
+            (self.summary_flag_fraction(after) or 0.0) -
+            (self.summary_flag_fraction(before) or 0.0),
+        )
+        if new_fraction > max_new:
+            violations.append(
+                f"new fraction {new_fraction:.4f} exceeds {max_new:.4f}"
+            )
+        for category in ("field", "spw"):
+            before_groups = self.summary_group_flag_fractions(before, category)
+            after_groups = self.summary_group_flag_fractions(after, category)
+            for group, group_after in after_groups.items():
+                group_new = max(
+                    0.0, group_after - before_groups.get(group, 0.0)
+                )
+                if group_new > max_group_new:
+                    violations.append(
+                        f"{category} {group} added {group_new:.4f}, "
+                        f"exceeding {max_group_new:.4f}"
+                    )
+        return violations
+
+    def postcal_total_flag_violations(self, summary):
+        """The limits on how much is flagged in all that are broken."""
+
+        max_total = float(self.task_config.get(
+            "postcal_max_total_fraction", 0.75
+        ))
+        max_group_total = float(self.task_config.get(
+            "postcal_max_group_total_fraction", 0.90
+        ))
+        violations = []
+        fraction = self.summary_flag_fraction(summary)
+        if fraction is not None and fraction > max_total:
+            violations.append(
+                f"total fraction {fraction:.4f} exceeds {max_total:.4f}"
+            )
+        for category in ("field", "spw"):
+            groups = self.summary_group_flag_fractions(summary, category)
+            for group, value in groups.items():
+                if value > max_group_total:
+                    violations.append(
+                        f"{category} {group} total {value:.4f} "
+                        f"exceeds {max_group_total:.4f}"
+                    )
+        return violations
+
+    def provisional_flags_will_be_released(self):
+        """Whether the provisional-solution flags are taken back after this pass.
+
+        ``release_provisional_solution_flags`` runs straight after the
+        corrected-data flagging pass and takes back every flag that only the
+        provisional (round-1) solutions wrote. When it will, those flags are
+        no part of what round 2 starts from, and a limit on how much is
+        flagged in all is judged after the release, not before it.
+
+        Judged before it, the limit counted them: 15MAR21 stopped at "total
+        fraction 0.7539 exceeds 0.7000" with 72.0% flagged before the
+        detectors ran, of which the raw-data flagging had left 23.8%; the
+        release would have left about 27%. 30MAR21's second half stopped at
+        0.8805 with 16.4% from the raw-data flagging and 1.3% new
+        (finding 191).
+        """
+
+        if not self.task_config.get("postcal_flagging", False):
+            return False
+        if not bool(self.task_config.get("release_provisional_flags", True)):
+            return False
+        names = self.postcal_checkpoint_names()
+        if (
+            self.checkpoint_exists(self.round1_release_checkpoint_name()) or
+            self.checkpoint_exists(names["prepared"]) or
+            self.checkpoint_exists(names["complete"])
+        ):
+            return False
+        try:
+            with open(self.round1_flag_state_path()) as handle:
+                version = json.load(handle).get("before_applycal_version")
+        except (OSError, ValueError, AttributeError):
+            return False
+        return bool(version) and self.flag_version_table(version).is_dir()
+
     def run_postcal_flagging(self):
 
         if not self.task_config.get("postcal_flagging", False):
@@ -4795,22 +5151,12 @@ class CalibrationManager:
                 versionname=previous_version,
             )
 
-        fields = list(dict.fromkeys(
-            field
-            for field in (
-                self.get_flux_calibrators() +
-                [self.get_bandpass_calibrator()] +
-                self.get_phase_calibrators() +
-                self.get_targets()
-            )
-            if field
-        ))
-        if not fields:
-            raise RuntimeError(
-                "No calibrator or target fields are available for the "
-                f"{telescope_label} corrected-data flagging pass."
-            )
+        fields = self.postcal_fields(telescope_label)
         field_selection = ",".join(fields)
+        # The limits on how much is flagged in all wait for the release that
+        # follows when there is one (finding 191); the limits on what this
+        # pass adds are judged here either way.
+        totals_after_release = self.provisional_flags_will_be_released()
 
         before = flagdata(
             vis=self.ms,
@@ -4845,6 +5191,7 @@ class CalibrationManager:
             "flag_version": version,
             "before_fraction": before_fraction,
             "correlation": correlation,
+            "total_limits_after_release": totals_after_release,
         }
         self.write_atomic_json(state_path, state)
 
@@ -4934,51 +5281,9 @@ class CalibrationManager:
                 )
 
             new_fraction = max(0.0, after_fraction - before_fraction)
-            max_new = float(self.task_config.get(
-                "postcal_max_new_fraction", 0.20
-            ))
-            max_total = float(self.task_config.get(
-                "postcal_max_total_fraction", 0.75
-            ))
-            max_group_new = float(self.task_config.get(
-                "postcal_max_group_new_fraction", 0.30
-            ))
-            max_group_total = float(self.task_config.get(
-                "postcal_max_group_total_fraction", 0.90
-            ))
-            violations = []
-            if new_fraction > max_new:
-                violations.append(
-                    f"new fraction {new_fraction:.4f} exceeds {max_new:.4f}"
-                )
-            if after_fraction > max_total:
-                violations.append(
-                    "total fraction "
-                    f"{after_fraction:.4f} exceeds {max_total:.4f}"
-                )
-
-            for category in ("field", "spw"):
-                before_groups = self.summary_group_flag_fractions(
-                    before,
-                    category,
-                )
-                after_groups = self.summary_group_flag_fractions(
-                    after,
-                    category,
-                )
-                for group, group_after in after_groups.items():
-                    group_before = before_groups.get(group, 0.0)
-                    group_new = max(0.0, group_after - group_before)
-                    if group_new > max_group_new:
-                        violations.append(
-                            f"{category} {group} added {group_new:.4f}, "
-                            f"exceeding {max_group_new:.4f}"
-                        )
-                    if group_after > max_group_total:
-                        violations.append(
-                            f"{category} {group} total {group_after:.4f} "
-                            f"exceeds {max_group_total:.4f}"
-                        )
+            violations = self.postcal_new_flag_violations(before, after)
+            if not totals_after_release:
+                violations += self.postcal_total_flag_violations(after)
 
             if violations:
                 raise RuntimeError(
@@ -5069,6 +5374,10 @@ class CalibrationManager:
     def round1_flag_state_path(self):
 
         return self.caldir / "round1_flag_state.json"
+
+    def round1_release_checkpoint_name(self):
+
+        return f"{str(self.telescope).lower()}_round1_flags_released"
 
     def flag_version_table(self, version):
         """Path of the table CASA keeps a named flag version in."""
@@ -5164,6 +5473,13 @@ class CalibrationManager:
 
         The step cannot make things worse than they were: the current
         flags are saved first and restored in full if anything fails.
+
+        When the corrected-data pass left its limits on how much is flagged
+        in all to this step (``total_limits_after_release`` in its state),
+        they are judged here, on the flags round 2 starts from: after the
+        release, or on the flags as they are when nothing could be released.
+        Broken, they stop the calibration as they did in that pass, with the
+        flags put back to what the pass left (finding 191).
         """
 
         if not self.task_config.get("postcal_flagging", False):
@@ -5172,8 +5488,11 @@ class CalibrationManager:
             return None
 
         names = self.postcal_checkpoint_names()
-        checkpoint = f"{str(self.telescope).lower()}_round1_flags_released"
+        checkpoint = self.round1_release_checkpoint_name()
         report_path = self.caldir / "round1_flag_release_report.json"
+        telescope_label = (
+            "uGMRT" if self.telescope == "ugmrt" else "MeerKAT"
+        )
 
         if self.checkpoint_exists(checkpoint):
             return None
@@ -5185,29 +5504,76 @@ class CalibrationManager:
             # would leave its tables and its data inconsistent.
             return None
 
-        def skip(reason):
-            print(
-                "WARNING: the flags written by the provisional solutions "
-                f"are kept, because {reason}."
-            )
-            self.write_atomic_json(
-                report_path,
-                {"status": "skipped", "reason": reason},
-            )
-            return None
-
         try:
             with open(self.round1_flag_state_path()) as handle:
                 before_applycal = json.load(handle).get(
                     "before_applycal_version"
                 )
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             before_applycal = None
         try:
             with open(self.caldir / f"{names['flagging']}_state.json") as handle:
-                after_applycal = json.load(handle).get("flag_version")
+                postcal_state = json.load(handle)
         except (OSError, ValueError):
-            after_applycal = None
+            postcal_state = {}
+        if not isinstance(postcal_state, dict):
+            postcal_state = {}
+        after_applycal = postcal_state.get("flag_version")
+        totals_here = bool(postcal_state.get("total_limits_after_release"))
+
+        def judge_totals(released):
+            """The total limits, judged on the flags as they are now."""
+
+            summary = flagdata(
+                vis=self.ms,
+                mode="summary",
+                field=",".join(self.postcal_fields(telescope_label)),
+                action="calculate",
+                ntime=self.postcal_flagdata_chunk_plan()["ntime"],
+            )
+            fraction = self.summary_flag_fraction(summary)
+            if fraction is None:
+                raise RuntimeError(
+                    "The flag summary for the post-calibration total limits "
+                    "returned no valid result."
+                )
+            violations = self.postcal_total_flag_violations(summary)
+            judged = {
+                "judged_after_release": released,
+                "fraction": fraction,
+                "field": self.summary_group_flag_fractions(summary, "field"),
+                "spw": self.summary_group_flag_fractions(summary, "spw"),
+                "violations": violations,
+            }
+            return judged
+
+        def limits_broken(judged):
+            return RuntimeError(
+                f"{telescope_label} post-calibration flagging exceeded its "
+                "safety limits"
+                + (
+                    " once the provisional-solution flags were released"
+                    if judged["judged_after_release"] else ""
+                )
+                + ": " + "; ".join(judged["violations"])
+            )
+
+        def kept(report):
+            """Round 2 goes on with the flags kept; the limits come first."""
+
+            if totals_here:
+                report["total_limits"] = judge_totals(released=False)
+            self.write_atomic_json(report_path, report)
+            if totals_here and report["total_limits"]["violations"]:
+                raise limits_broken(report["total_limits"])
+            return None
+
+        def skip(reason):
+            print(
+                "WARNING: the flags written by the provisional solutions "
+                f"are kept, because {reason}."
+            )
+            return kept({"status": "skipped", "reason": reason})
 
         if not before_applycal:
             return skip(
@@ -5256,15 +5622,11 @@ class CalibrationManager:
                 "restored to what they were, and round 2 proceeds on them "
                 "as it did before this step existed."
             )
-            self.write_atomic_json(
-                report_path,
-                {
-                    "status": "failed_restored",
-                    "reason": f"{type(exc).__name__}: {exc}",
-                    "restored_version": safety_version,
-                },
-            )
-            return None
+            return kept({
+                "status": "failed_restored",
+                "reason": f"{type(exc).__name__}: {exc}",
+                "restored_version": safety_version,
+            })
 
         total = max(1, counts["total"])
         report = {
@@ -5282,6 +5644,28 @@ class CalibrationManager:
             "rows": counts["rows"],
             "rows_handled_singly": counts["rows_handled_singly"],
         }
+        if totals_here:
+            try:
+                report["total_limits"] = judge_totals(released=True)
+            except Exception:
+                flagmanager(
+                    vis=self.ms,
+                    mode="restore",
+                    versionname=safety_version,
+                )
+                raise
+            if report["total_limits"]["violations"]:
+                # Put back what the corrected-data pass left, so a second
+                # attempt releases from the same state and judges the same.
+                flagmanager(
+                    vis=self.ms,
+                    mode="restore",
+                    versionname=safety_version,
+                )
+                report["status"] = "failed_limits"
+                report["restored_version"] = safety_version
+                self.write_atomic_json(report_path, report)
+                raise limits_broken(report["total_limits"])
         self.write_atomic_json(report_path, report)
         self.mark_checkpoint(checkpoint)
         print(
@@ -5474,6 +5858,7 @@ class CalibrationManager:
             "amp",
             "fluxscale",
             "applycal",
+            "polarisation",
         ]:
             (self.caldir / f"{stage}.done").unlink(missing_ok=True)
 
@@ -5538,6 +5923,43 @@ class CalibrationManager:
         )
         self.mark_checkpoint(names["complete"])
         self.calibration_rounds = 2
+
+    # =========================================================
+    # POLARISATION
+    # =========================================================
+
+    def run_polarisation(self):
+        """Cross-hand delay, leakage and cross-hand phase (polcal.py).
+
+        After the parallel-hand calibration and before the targets are
+        split, when the data hold cross hands and a calibrator can serve;
+        ``polarisation_enabled`` (auto, on, off) decides.
+        """
+
+        if self.checkpoint_exists("polarisation"):
+            print("Polarisation calibration already completed.")
+            return
+        if self.checkpoint_exists("split"):
+            # A run calibrated before this stage existed: its targets are
+            # already split, and correcting the MS again would leave them
+            # behind. Calibrating afresh includes the polarisation.
+            print(
+                "Polarisation calibration skipped: the targets were split "
+                "before it; recalibrate to include it."
+            )
+            return
+        spec = importlib.util.spec_from_file_location(
+            "calibration_polcal", Path(__file__).resolve().parent / "polcal.py"
+        )
+        polcal_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(polcal_module)
+        report = polcal_module.run(self)
+        print(
+            "Polarisation calibration: "
+            + str(report.get("status"))
+            + (f" ({report['reason']})" if report.get("reason") else "")
+        )
+        self.mark_checkpoint("polarisation")
 
     # Backward-compatible entry point retained for external wrappers.
     def run_meerkat_second_round(self):
@@ -7094,6 +7516,12 @@ class CalibrationManager:
         # flattened the spectrum.  For configured telescopes, accepted new
         # flags are followed by a complete fresh set of calibration solutions.
         self.run_second_round()
+
+        #
+        # Polarisation: cross-hand delay, leakage and cross-hand phase,
+        # applied with the parallactic angle, where the data allow it
+        #
+        self.run_polarisation()
 
         #
         # Split calibrated targets
